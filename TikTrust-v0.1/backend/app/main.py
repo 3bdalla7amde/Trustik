@@ -1,0 +1,193 @@
+"""FastAPI entry point: Gemini claim extraction + Serper search."""
+from __future__ import annotations
+import asyncio, json, re, time, uuid
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from collections import defaultdict, deque
+from hmac import compare_digest
+from typing import Any
+import httpx
+from fastapi import FastAPI, Header, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
+from .config import Settings
+from .models import VERSION, LEGACY, AnalyzeRequest
+from .providers import MockGemini, SerperSearch
+from .service import Analyzer
+from .jobs import AnalysisJobs
+from .telemetry import ProviderTelemetry
+from .factcheck import GoogleFactCheck
+from .reasoning import create_reasoner, transcript_route
+
+# One HTTP client serves every analysis, so Gemini/Serper connections (and their TLS handshakes) are
+# reused instead of rebuilt per video. Per-request telemetry is routed to the analysis that made the
+# call through a context variable, because asyncio tasks inherit the context they were created in.
+_telemetry: ContextVar[ProviderTelemetry | None] = ContextVar('tiktrust_telemetry', default=None)
+
+async def _on_request(request):
+    request.extensions['tiktrust_started'] = time.perf_counter()
+    if (t := _telemetry.get()) is not None: await t.request(request)
+
+async def _on_response(response):
+    if (t := _telemetry.get()) is not None: await t.response(response)
+
+MOCK_SCENARIOS={'supported','contradicted','no_sources','no_claims','extraction_failure','grounding_failure'}
+
+def create_app(config:Settings|None=None,*,transport:httpx.AsyncBaseTransport|None=None)->FastAPI:
+    settings=config or Settings.from_env()
+    clients:dict[str,httpx.AsyncClient]={}
+    def http_client()->httpx.AsyncClient:
+        if 'live' not in clients:
+            clients['live']=httpx.AsyncClient(
+                timeout=settings.provider_timeout,transport=transport,trust_env=settings.trust_env,
+                limits=httpx.Limits(max_connections=32,max_keepalive_connections=16,keepalive_expiry=20),
+                event_hooks={'request':[_on_request],'response':[_on_response]})
+        return clients['live']
+    @asynccontextmanager
+    async def lifespan(_app):
+        yield
+        if (client:=clients.pop('live',None)) is not None: await client.aclose()
+    app=FastAPI(title='TikTrust backend',version='0.1.1',lifespan=lifespan)
+    app.add_middleware(CORSMiddleware,allow_origins=list(settings.allowed_origins),
+        allow_credentials=False,allow_methods=['GET','POST','OPTIONS'],
+        allow_headers=['Content-Type','X-Mock-Scenario','X-Mock-Delay-Ms','Authorization','X-TikTrust-Async'])
+    jobs = AnalysisJobs(settings)
+    job_requests = {}
+    windows:dict[str,deque[float]]=defaultdict(deque)
+    def fail(body:Any,*,code:str,detail:str,http_status:int,started:float,retryable=False,retry_after_ms=None):
+        raw=body if isinstance(body,dict) else {}
+        vid=raw.get('video_id'); rid=raw.get('request_id')
+        version=raw.get('contract_version') if isinstance(raw.get('contract_version'),str) and raw.get('contract_version') in {VERSION,LEGACY} else VERSION
+        obj={'contract_version':version,'request_id':rid if isinstance(rid,str) and 8<=len(rid)<=64 else None,
+             'video_id':vid if isinstance(vid,str) and re.fullmatch(r'[0-9]{8,}',vid) else None,
+             'status':'failed','claims':[],
+             'server_timings':{'total_ms':round(max(0,(time.perf_counter()-started)*1000),3)},
+             'error':{'code':code,'message':detail,'retryable':retryable}}
+        if retry_after_ms is not None: obj['error']['retry_after_ms']=retry_after_ms
+        if version==VERSION:
+            obj.update({'analysis_id':'analysis_'+uuid.uuid4().hex[:16],'mock':settings.mode=='mock','pipeline_stages':[],
+                'video_assessment':{'label':'unassessed','rationale':'Request could not be processed.',
+                    'coverage':0,'material_claim_ids':[],'assessed_claim_ids':[],
+                    'limitations':[],'rule_version':'gemini-grounded-v0.4'}})
+        return JSONResponse(status_code=http_status,content=obj)
+
+    @app.get('/health')
+    def health():
+        return {'status':'ok','mode':settings.mode,'contract_version':VERSION,
+                'active_provider': (
+                    settings.model_for('ar')[0] if settings.model_for('ar')[0] == settings.model_for('en')[0]
+                    else 'language_routed'
+                ) if settings.mode=='live' else 'synthetic_mock',
+                'reasoning_routes': {lang: dict(zip(('provider', 'model'), settings.model_for(lang))) for lang in ('ar', 'en')},
+                'groq_key_configured':bool(settings.groq_api_key),
+                'nvidia_key_configured':bool(settings.nvidia_api_key),
+                'gemini_key_configured':bool(settings.gemini_api_key),
+                'search_provider':'serper' if settings.mode=='live' else 'synthetic_mock',
+                'serper_key_configured':bool(settings.serper_api_key),
+                'google_factcheck_api_enabled':settings.mode == 'live' and bool(settings.google_factcheck_api_key),'gemini_model':settings.gemini_model}
+
+    @app.post('/v1/analyze')
+    async def analyze(request:Request,x_mock_scenario:str|None=Header(default=None),x_mock_delay_ms:str=Header(default='0')):
+        started=time.perf_counter()
+        if request.headers.get('content-length'):
+            try:
+                if int(request.headers['content-length'])>settings.max_request_bytes:
+                    return fail(None,code='payload_too_large',detail='Request exceeds limit',http_status=413,started=started)
+            except ValueError: pass
+        body=await request.body()
+        if len(body)>settings.max_request_bytes:
+            return fail(None,code='payload_too_large',detail='Request exceeds limit',http_status=413,started=started)
+        try: payload=json.loads(body)
+        except (ValueError,UnicodeDecodeError):
+            return fail(None,code='invalid_request',detail='Malformed JSON',http_status=400,started=started)
+        if not isinstance(payload,dict):
+            return fail(payload,code='invalid_request',detail='JSON object required',http_status=422,started=started)
+        if settings.bearer_token:
+            provided=request.headers.get('Authorization','')
+            if not compare_digest(provided,'Bearer '+settings.bearer_token):
+                return fail(payload,code='invalid_request',detail='Unauthorized',http_status=401,started=started)
+        try: parsed=AnalyzeRequest.model_validate(payload)
+        except ValidationError as exc:
+            too_long=any(it.get('type')=='string_too_long' and 'transcript' in it.get('loc',()) for it in exc.errors())
+            return fail(payload,code='payload_too_large' if too_long else 'invalid_request',
+                        detail='Transcript too long' if too_long else 'Request did not match contract',
+                        http_status=413 if too_long else 422,started=started)
+        address=request.client.host if request.client else 'local'
+        q=windows[address];now=time.monotonic()
+        while q and q[0]<=now-60:q.popleft()
+        if len(q)>=settings.max_requests_per_minute:
+            return fail(payload,code='rate_limited',detail='Pilot rate limit exceeded',http_status=429,
+                        started=started,retryable=True,retry_after_ms=60000)
+        q.append(now)
+        try:delay=int(x_mock_delay_ms)
+        except ValueError:
+            return fail(payload,code='invalid_request',detail='Mock delay must be integer',http_status=422,started=started)
+        if not 0 <= delay <= 1000:
+            return fail(payload,code='invalid_request',detail='Mock delay must be between 0 and 1000',http_status=422,started=started)
+
+        async def operation():
+            telemetry = ProviderTelemetry()
+            _telemetry.set(telemetry)
+            if settings.mode=='mock':
+                scenario=x_mock_scenario if x_mock_scenario in MOCK_SCENARIOS else 'supported'
+                mock = MockGemini(scenario, delay)
+                result = await Analyzer(settings,mock,mock,mock=True).analyze(parsed)
+            else:
+                client = http_client()
+                route = transcript_route(parsed.transcript.text, parsed.transcript.language)
+                provider, model = settings.model_for(route)
+                reasoner = create_reasoner(settings, client, provider, model)
+                factcheck = GoogleFactCheck(client, settings.google_factcheck_api_key) if settings.google_factcheck_api_key else None
+                result = await Analyzer(settings, reasoner, SerperSearch(settings, client), factcheck=factcheck,
+                                        language_route=route).analyze(parsed)
+            result.telemetry = {'calls': telemetry.calls}
+            return result
+
+        handle, task = jobs.submit(parsed, (x_mock_scenario, delay), operation)
+        # Remember correlation data only for outstanding polling handles.
+        for old in list(job_requests):
+            if old not in jobs.handles:
+                job_requests.pop(old, None)
+        job_requests[handle] = parsed
+        if request.headers.get('X-TikTrust-Async') == '1':
+            await asyncio.sleep(0)
+            if task.done() and not task.cancelled() and task.exception() is None:
+                cached = task.result()
+                if cached.telemetry.get('cache', {}).get('hit'):
+                    result = jobs.correlate(cached, parsed)
+                    return JSONResponse(content=result.for_version(parsed.contract_version))
+            return JSONResponse(status_code=202, content={
+                'job_id': handle, 'request_id': parsed.request_id, 'video_id': parsed.video_id,
+                'poll_after_ms': 1000,
+            })
+        try:
+            result = jobs.correlate(await asyncio.shield(task), parsed)
+            return JSONResponse(status_code=502 if result.status=='failed' else 200,
+                                content=result.for_version(parsed.contract_version))
+        except Exception:
+            return fail(payload,code='internal',detail='Analysis storage or execution failed',
+                        http_status=500,started=started,retryable=True)
+
+    @app.get('/v1/jobs/{job_id}')
+    async def poll(job_id:str, request:Request):
+        started = time.perf_counter()
+        if settings.bearer_token and not compare_digest(request.headers.get('Authorization',''), 'Bearer '+settings.bearer_token):
+            return fail(None,code='invalid_request',detail='Unauthorized',http_status=401,started=started)
+        entry = jobs.handles.get(job_id)
+        parsed = job_requests.get(job_id)
+        if entry is None or parsed is None or time.monotonic() - entry[1] >= 600:
+            return fail(None,code='invalid_request',detail='Analysis job expired or unavailable',http_status=404,started=started,retryable=True)
+        task = entry[0]
+        if not task.done():
+            return JSONResponse(status_code=202,content={'job_id':job_id,'poll_after_ms':1000,'progress':jobs.progress.get(entry[2], {'phase':'analyzing'})})
+        try:
+            result = jobs.correlate(task.result(), parsed)
+            return JSONResponse(status_code=502 if result.status=='failed' else 200,
+                                content=result.for_version(parsed.contract_version))
+        except Exception:
+            return fail(parsed.model_dump(),code='internal',detail='Analysis storage or execution failed',
+                        http_status=500,started=started,retryable=True)
+    return app
+
+app=create_app()
