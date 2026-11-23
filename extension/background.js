@@ -1,6 +1,7 @@
 // Service worker entry. Listeners are registered synchronously (MV3 requirement); handlers
 // wait for boot (storage load + resume of orphaned jobs) before touching state.
 import { createFeedSessions } from './core/feed-session.js';
+import { shadowVisit } from './core/shadow-scheduler.js';
 import { createStore } from './core/store.js';
 import { createRegistry } from './core/registry.js';
 import { createPipeline } from './core/pipeline.js';
@@ -112,6 +113,24 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         await feedSessions.begin(_sender.tab?.id ?? 0, msg.session_id);
         notify();
         return sendResponse({ ok: true });
+      case 'SHADOW_VISIT': {
+        const tab = _sender.tab?.id;
+        const opts = settings.get();
+        if (!opts.enabled || !opts.enableAdaptiveScheduler || !opts.schedulerShadowMode ||
+            !Number.isInteger(tab) || !msg.session_id || !feedSessions.accepts(tab, msg.session_id) ||
+            !Number.isFinite(msg.timestamp_ms) || msg.timestamp_ms < 0 ||
+            (msg.video_id !== null && (typeof msg.video_id !== 'string' || !/^\d{8,}$/.test(msg.video_id)))) {
+          return sendResponse({ ok: false });
+        }
+        const all = pipeline.list(1000);
+        const records = feedSessions.filter(tab, all).sort((a, b) => a.feed_rank - b.feed_rank);
+        if (msg.video_id !== null && !records.some(record => record.video_id === msg.video_id)) {
+          return sendResponse({ ok: false });
+        }
+        const busy = all.filter(record => record.status === 'analyzing').length;
+        await feedSessions.shadow(tab, previous => shadowVisit(previous, records, msg, opts, busy));
+        return sendResponse({ ok: true });
+      }
       case MSG.DISCOVERED: {
         if (!feedSessions.accepts(_sender.tab?.id ?? 0, msg.session_id)) return sendResponse({ ok: false });
         if (!settings.get().enabled || !Array.isArray(msg.items)) return sendResponse({ ok: false });

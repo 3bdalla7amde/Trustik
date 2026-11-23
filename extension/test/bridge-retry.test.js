@@ -6,11 +6,17 @@ import assert from 'node:assert/strict';
 test('bridge keeps retrying a worker that is slow to start instead of giving up after three tries', async () => {
   const listeners = new Map();
   const posted = [];
+  const events = [];
   const sent = [];
   let failuresLeft = 6; // old code gave up after 3 attempts and never recovered
-  const page = { addEventListener: (name, handler) => listeners.set(name, handler), postMessage: m => posted.push(m) };
+  const page = {
+    addEventListener: (name, handler) => listeners.set(name, handler),
+    postMessage: m => posted.push(m),
+    dispatchEvent: event => events.push(event.type),
+  };
   runInNewContext(readFileSync(new URL('../capture/bridge.js', import.meta.url), 'utf8'), {
     window: page,
+    Event,
     location: { origin: 'https://www.tiktok.com' },
     crypto: { randomUUID: () => 'session-1' },
     chrome: { runtime: { id: 'ext', async sendMessage(message) {
@@ -29,4 +35,5 @@ test('bridge keeps retrying a worker that is slow to start instead of giving up 
   assert.equal(sent[1].items[0].video_id, '7000000000000000001');
   assert.equal(sent[1].items[0].metadata.view_count, 0);
   assert.ok(posted.some(m => m.__tiktrust === 'BRIDGE_READY'), 'readiness is announced once the session is accepted');
+  assert.deepEqual(events, ['tiktrust-visit-session-ready']);
 });

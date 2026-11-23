@@ -48,6 +48,15 @@ export function createFeedSessions(storage) {
     tabIds() {
       return Object.keys(sessions).map(Number).filter(Number.isInteger);
     },
+    async shadow(tab, update) {
+      const session = sessions[tab];
+      if (!session) return;
+      const previous = session.shadow_visits?.at(-1);
+      const snapshot = update(previous);
+      if (!snapshot || snapshot === previous) return;
+      session.shadow_visits = [...(session.shadow_visits ?? []).slice(-63), snapshot];
+      await save();
+    },
     summary(tab) {
       const session = sessions[tab];
       if (!session) return null;
@@ -56,6 +65,7 @@ export function createFeedSessions(storage) {
         video_count: session.videos.length,
         measured_videos: session.measured_videos?.length ?? 0,
         network: { ...session.network },
+        ...(session.shadow_visits ? { shadow_visits: session.shadow_visits } : {}),
       };
     },
     networkSession(videoId) {

@@ -122,9 +122,48 @@
     return request;
   }
 
+  let observeVisits = false;
+  let lastVisit;
+  const onVisitScroll = () => schedule();
+  function updateVisitSettings(settings) {
+    const enabled = settings?.enabled !== false && settings?.enableAdaptiveScheduler === true && settings?.schedulerShadowMode !== false;
+    if (observeVisits === enabled) return;
+    observeVisits = enabled;
+    if (enabled) {
+      addEventListener('scroll', onVisitScroll, { capture: true, passive: true });
+      schedule();
+    } else {
+      removeEventListener('scroll', onVisitScroll, true);
+      lastVisit = undefined;
+    }
+  }
+  chrome.storage?.local?.get('settings').then(value => updateVisitSettings(value.settings)).catch(() => {});
+  chrome.storage?.onChanged?.addListener((changes, area) => {
+    if (area === 'local' && changes.settings) updateVisitSettings(changes.settings.newValue);
+  });
+  document.addEventListener?.('visibilitychange', () => { if (observeVisits) schedule(); });
+  addEventListener('tiktrust-visit-session-ready', () => { if (observeVisits) schedule(); });
+  function observeVisit() {
+    if (!observeVisits) return;
+    const session = globalThis.tikTrustVisitSession?.();
+    if (!session) return;
+    const id = document.visibilityState === 'hidden' ? null : currentVideo(document, location.href, innerHeight, covers)?.id ?? null;
+    if (lastVisit?.id === id) return;
+    const player = [...document.querySelectorAll('video')].find(video => !video.paused && !video.ended &&
+      (video.closest('[data-tiktrust-video-id]')?.getAttribute('data-tiktrust-video-id') === id));
+    const visit = { id };
+    lastVisit = visit;
+    chrome.runtime.sendMessage({ type: 'SHADOW_VISIT', v: 1, session_id: session, video_id: id,
+      timestamp_ms: performance.now(), video_duration_ms: Number.isFinite(player?.duration) ? player.duration * 1000 : null
+    }).then(reply => { if (!reply?.ok && lastVisit === visit) lastVisit = undefined; }).catch(() => {
+      if (lastVisit === visit) lastVisit = undefined;
+    });
+  }
+
   function refresh() {
     frame = 0;
     if (!document.body) return;
+    observeVisit();
     const active = new Set();
     const placements = new Set();
     for (const anchor of document.querySelectorAll(descriptions)) {

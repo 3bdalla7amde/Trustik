@@ -3,24 +3,43 @@
   "role": "scheduler",
   "branch": "feat/adaptive-scheduler",
   "base_commit": "f8aef914df55548b74f33db154d4290f757758de",
-  "last_verified_commit": "f8aef914df55548b74f33db154d4290f757758de",
-  "status": "pending",
-  "current_milestone": "Bounded scheduling and visit lifecycle",
-  "completed": [],
-  "files_changed": [],
+  "last_verified_commit": "b5ecc0d237e565f7b415c3c1ca07a9bfb5ee8670",
+  "status": "shadow_ready",
+  "current_milestone": "Two-level scheduler shadow observations",
+  "completed": [
+    "Gated page visit telemetry with per-tab session isolation",
+    "Bounded extraction and analysis forecasts based on dwell, observed service latency, and queue pressure",
+    "Persist 64 recent observations and expose them through LIST_VIDEOS"
+  ],
+  "files_changed": [
+    "extension/background.js",
+    "extension/capture/bridge.js",
+    "extension/core/feed-session.js",
+    "extension/core/shadow-scheduler.js",
+    "extension/reliability-banner/banner.js",
+    "extension/test/bridge-retry.test.js",
+    "extension/test/shadow-scheduler.test.js"
+  ],
   "contracts_used": [
     "shared/contracts/v0.4.json"
   ],
   "tests": {
-    "command": null,
-    "passing": null,
-    "failing": null,
-    "last_run_utc": null
+    "last_run_utc": "2026-11-23T18:49:46.9478263+00:00",
+    "failing": 0,
+    "passing": 17,
+    "command": "node --test extension/test/shadow-scheduler.test.js extension/test/bridge-retry.test.js extension/test/reliability-banner.test.js extension/test/feed-session.test.js"
   },
   "blockers": [],
-  "known_risks": [],
-  "uncommitted_work": "See role worktree; this assignment records the Gate 0 handoff.",
-  "next_exact_action": "Replay skip, revisit, quota and paid-in-flight outcomes.",
+  "known_risks": [
+    "Chrome and live TikTok visit detection have not been verified",
+    "Forecasts are counterfactual and provide no measured accuracy or latency improvement"
+  ],
   "owner_approval_needed": false,
-  "last_updated_utc": "2026-11-23T13:24:15.945986+00:00"
+  "last_updated_utc": "2026-11-23T18:49:46.9662830+00:00",
+  "done": "Scheduler shadow observations through the worker and session storage.",
+  "commit": "The commit containing this checkpoint.",
+  "remaining": "Controlled scheduling, skip cancellation, and live forecast calibration.",
+  "next_batch": "Per-handle skip and lifecycle, including persistence of in-flight results.",
+  "manual_test": "In the extension service-worker console, set enableAdaptiveScheduler and schedulerShadowMode to true in chrome.storage.local.settings, reload the extension and TikTok, scroll, then inspect chrome.storage.local.get(\"feed_sessions\") for shadow_visits.",
+  "unverified": "Live Chrome/TikTok measurement and forecast quality."
 }
