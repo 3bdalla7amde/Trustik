@@ -56,10 +56,29 @@ async function runVisual() {
   try {
     combined.throwIfAborted();
     const result = await registry.get('local_ocr').run(record, { signal: combined });
-    coverage.status = result.outcome === 'ok' ? 'text_extracted' : 'unavailable';
-    if (result.outcome === 'ok') {
-      coverage.artifact = { transcript: result.transcript, ...result.payload };
+    if (result.outcome !== 'ok') {
+      coverage.status = 'unavailable';
+      return;
     }
+    coverage.artifact = { transcript: result.transcript, ...result.payload };
+    const { text, language, completeness } = result.transcript;
+    if (store.get(id) === record && !record.visual_analysis_attempted && settings.get().enableVisualEnrichment &&
+        analyzer.enabled() && (!visit || pipeline.canUpdate(visit)) && !combined.aborted &&
+        typeof text === 'string' && text.trim() && /^[A-Za-z0-9-]{1,64}$/.test(language) &&
+        ['complete', 'truncated', 'unknown'].includes(completeness)) {
+      record.visual_analysis_attempted = true;
+      store.touch(id);
+      await store.flush();
+      combined.throwIfAborted();
+      if (store.get(id) !== record || !settings.get().enableVisualEnrichment ||
+          (visit && !pipeline.canUpdate(visit))) return;
+      // Keep the sampled text's claims and evidence separate from the primary video verdict.
+      const visual = { ...record, transcript: { text, language, completeness, source: 'ocr' } };
+      coverage.analysis = await analyzer.analyze(visual, {
+        visit, visitSignal: combined, retryTransport: false, canPublishProgress: () => false,
+      });
+    }
+    coverage.status = 'text_extracted';
   } catch {
     coverage.status = (signal?.aborted || controller.signal.aborted) ? 'skipped' : 'unavailable';
   } finally {

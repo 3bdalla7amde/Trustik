@@ -224,7 +224,7 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
     }
   }
 
-  async function analyze(rec, { onClaimsExtracted, visitSignal, visit, canPublishProgress = () => true } = {}) {
+  async function analyze(rec, { onClaimsExtracted, visitSignal, visit, canPublishProgress = () => true, retryTransport = true } = {}) {
     const session = visit?.session_id ? { id: visit.session_id, tab: visit.tab, video_id: rec.video_id }
       : getNetworkSession(rec.video_id);
     let extractionReported = false;
@@ -238,7 +238,7 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
     try {
       let result = await analyzeOnce(rec, session, reportProgress, visitSignal);
       const backendRetried = (result.telemetry?.retry_count ?? 0) > 0;
-      if (result.status === 'failed' && result.error?.retryable && !backendRetried && !visitSignal && enabled()) {
+      if (retryTransport && result.status === 'failed' && result.error?.retryable && !backendRetried && !visitSignal && enabled()) {
         onProgress(rec, { phase: 'retry_wait', retry_at: Date.now() + retryDelayMs, retry_count: 1 });
         await sleepImpl(retryDelayMs);
         if (enabled()) {

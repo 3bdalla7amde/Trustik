@@ -94,3 +94,73 @@ test('worker restart prioritizes the persisted active visit without a new observ
     delete globalThis.chrome;
   }
 });
+
+test('visual OCR gets one schema-shaped evidence pass and unresolved visual context blocks Trusted', async () => {
+  const { FakeStorage, mockResponse, sleep, VTT } = await import('./_helpers.js');
+  await import('../ui/assessment-copy.js');
+  await import('../reliability-banner/placement.js');
+  const storage = new FakeStorage();
+  storage.data.settings = {
+    backendUrl: 'http://127.0.0.1:8000', enableVisualEnrichment: true,
+    mediaUrl: 'http://127.0.0.1:8000', mediaToken: 'synthetic-media-token-no-secret',
+  };
+  const id = '7000000000000000001';
+  const claimText = 'The council opened on Monday.';
+  const ctx = { needs_visual_context: true, visual_reason: 'references_on_screen_text', visual_targets: ['ocr_frames'] };
+  const requests = [];
+  const originalFetch = globalThis.fetch;
+  let listener;
+  globalThis.chrome = {
+    storage: { local: storage },
+    runtime: { getManifest: () => ({ version: '0.1.0' }), sendMessage() {},
+      onMessage: { addListener(value) { listener = value; } } },
+  };
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === '/captions') return new Response(VTT.replaceAll('Hello example world.', 'Look at the text on screen.'));
+    if (path === '/video') return new Response('fake mp4');
+    if (path === '/v1/local-media/frames') return Response.json({ status: 'ok', text: claimText });
+    assert.equal(path, '/v1/analyze');
+    const req = JSON.parse(init.body);
+    requests.push(req);
+    if (req.transcript.source === 'ocr') {
+      return Response.json(mockResponse(req, {
+        claims: [{ claim_id: 'c1', text: claimText, fact_check: { state: 'no_matching_review_found', reviews: [] },
+          assessment: { label: 'supported' } }],
+      }));
+    }
+    return Response.json(mockResponse(req, {
+      status: 'no_checkable_claims', extraction: { visual_context: ctx },
+    }));
+  };
+  try {
+    await import('../background.js?visual-evidence');
+    const call = msg => new Promise(resolve => listener({ v: 1, ...msg }, { tab: { id: 7 } }, resolve));
+    assert.equal((await call({ type: 'PAGE_SESSION', session_id: 'visual-test' })).ok, true);
+    const item = {
+      video_id: id,
+      metadata: { caption_tracks: [{ language: 'eng-US', source: 'ASR', format: 'webvtt' }] },
+      track_urls: [{ language: 'eng-US', source: 'ASR', format: 'webvtt', url: 'https://test.tiktokcdn.com/captions' }],
+      media: { videoUrl: 'https://test.tiktokcdn.com/video' },
+      provenance: { feed_type: 'for_you', item_index: 0, batch_size: 1, received_at: Date.now() },
+    };
+    assert.equal((await call({ type: 'DISCOVERED', session_id: 'visual-test', items: [item] })).created, 1);
+    let video;
+    for (let i = 0; i < 120; i++) {
+      ({ video } = await call({ type: 'GET_VIDEO', video_id: id }));
+      if (video.visual_coverage?.analysis || video.visual_coverage?.status === 'text_extracted') break;
+      await sleep(10);
+    }
+    assert.deepEqual(requests.map(req => req.transcript.source), ['native_captions', 'ocr']);
+    assert.deepEqual(requests[1].transcript, { text: claimText, language: 'und', source: 'ocr', completeness: 'unknown' });
+    assert.equal(requests[1].video_id, id);
+    assert.equal(storage.data['v:' + id].visual_analysis_attempted, true);
+    assert.equal(video.visual_coverage.analysis.claims[0].text, claimText);
+    assert.equal(video.visual_coverage.analysis.claims[0].assessment.label, 'supported');
+    assert.equal(globalThis.TikTrustBannerPlacement.display(video, id), null);
+  } finally {
+    await sleep(175);
+    globalThis.fetch = originalFetch;
+    delete globalThis.chrome;
+  }
+});
