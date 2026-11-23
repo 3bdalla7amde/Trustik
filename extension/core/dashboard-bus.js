@@ -41,11 +41,11 @@ export function createDashboardBus({ enabled = () => false, publish = () => {}, 
       const row = rows.get(video);
       if (row) row.observing = (row.observing ?? 0) + 1;
     },
-    serverStage(video, stage, state, time = clock()) {
+    serverStage(video, stage, state, time = clock(), note) {
       const row = rows.get(video);
       if (!row || !enabled()) return;
       if (stage === 'visit') markSkipped(video, row, time);
-      else if (stage) this.emit(video, stage, state, undefined, undefined, time);
+      else if (stage) this.emit(video, stage, state, note, undefined, time);
       else {
         row.observing = Math.max(0, (row.observing ?? 0) - 1);
         if (row.observing) return;

@@ -191,15 +191,18 @@ class Analyzer:
             timings.total_ms=elapsed(t0)
             if extraction and extraction.visual_context and extraction.visual_context.needs_visual_context:
                 notes.append('Material visual context has not been assessed.')
+            assessment = assessment or assess_video(
+                claims, status, transcript_complete=req.transcript.completeness == 'complete',
+                limited=limited, mock=self.mock, extraction=extraction, context=context_evaluation,
+                rule_version=self.rule_version,
+            )
+            if self.event_log and not self.mock and interested():
+                self.event_log('dashboard_stage', stage='analysis', state='done', assessment=assessment.label)
             return AnalyzeResponse(contract_version=VERSION,request_id=req.request_id,video_id=req.video_id,
                 status=status,claims=claims,server_timings=timings,analysis_id=analysis_id,
                 pipeline_stages=stages,error=error,uncertainty_notes=notes,
                 extraction=extraction,centrality_conflict=centrality_conflict,
-                video_assessment=assessment or assess_video(
-                    claims, status, transcript_complete=req.transcript.completeness == 'complete',
-                    limited=limited, mock=self.mock, extraction=extraction, context=context_evaluation,
-                    rule_version=self.rule_version,
-                ),
+                video_assessment=assessment,
                 mock=self.mock,models={'claim_extractor':self.provider.model_id,
                      'search_provider':self.search.search_id,
                      'reasoning_provider':self.provider.provider_id,

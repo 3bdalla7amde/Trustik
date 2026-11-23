@@ -214,8 +214,10 @@ def create_app(config: Settings | None = None, *, transport: httpx.AsyncBaseTran
 
         def trace(event, **fields):
             if dashboard is not None and event == 'dashboard_stage':
-                dashboard.append({'stage': fields['stage'], 'state': fields['state'],
-                                  'at_ms': dashboard_now_ms()})
+                entry = {'stage': fields['stage'], 'state': fields['state'], 'at_ms': dashboard_now_ms()}
+                if 'assessment' in fields:
+                    entry['assessment'] = fields['assessment']
+                dashboard.append(entry)
                 return
             if event == 'dashboard_stage':
                 return

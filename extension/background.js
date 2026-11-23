@@ -59,8 +59,12 @@ chrome.runtime.onConnect?.addListener(port => {
   });
   startup ??= start();
   void startup.then(error => {
-    if (disconnected || error) return;
+    if (disconnected) return;
     try {
+      if (error) {
+        port.disconnect();
+        return;
+      }
       port.postMessage(dashboard.events());
       dashboardPorts.add(port);
     } catch {
@@ -137,7 +141,9 @@ async function runVisual() {
         dashboard.observe(dashboardRow);
       }
       coverage.analysis = await analyzer.analyze(visual, {
-        onDashboardStage: observe ? (stage, state, time) => dashboard.serverStage(dashboardRow, stage, state, time) : undefined,
+        onDashboardStage: observe ? (stage, state, time, note) => {
+          if (!note) dashboard.serverStage(dashboardRow, stage, state, time);
+        } : undefined,
         visit, visitSignal: combined, retryTransport: false, canPublishProgress: () => false,
       });
     }

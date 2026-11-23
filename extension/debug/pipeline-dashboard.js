@@ -38,7 +38,9 @@ const RAW=[
 const SAMPLE=RAW.map(([t,video,stage,state,note])=>({t,video,stage,state,note,...(stage==='feed'?{label:VIDEOS[video][0],kind:VIDEOS[video][1],meta:VIDEOS[video][2]}:{})})).map(e=>e.stage==='badge'&&e.state==='nobadge'?{...e,legacy:'Transcript not assessed'}:e).sort((a,b)=>a.t-b.t);
 
 let strict=true;
-let events=SAMPLE.slice(), mode='replay', now=0, playing=false, speed=1, last=0, liveAnchor=0;
+let events=SAMPLE.slice(), mode='replay', now=0, playing=false, speed=1, last=0;
+let pendingFrame=false, gridDirty=true, paintedCount=-1;
+let reconnect=()=>{};
 let replay=SAMPLE.slice(), imported=null;
 const live=[];
 const END=()=>replay.at(-1)?.t ?? 0;
@@ -72,13 +74,17 @@ function compute(T){
     if(e.t>T) break;
     let v=V[e.video];
     if(!v){v=V[e.video]={id:e.video,label:e.label||('Video '+(order.length+1)),kind:e.kind||'video',meta:e.meta||'',skipped:false,called:{},stages:{}};order.push(e.video);}
-    if(e.label) v.label=e.label; if(e.kind) v.kind=e.kind; if(e.meta) v.meta=e.meta;
+    if(e.label) v.label=e.label; if(e.kind) v.kind=e.kind; if(e.meta && e.stage!=='badge') v.meta=e.meta;
     if(e.stage==='visit'){
       v.skipped=true;
       for(const s of STAGES){const c=v.stages[s]; if(s!=='feed'&&c&&(c.state==='queued'||(c.state==='running'&&!NONINT.includes(s)))) v.stages[s]={state:'skipped',note:'not started'};}
     } else {
       if(v.skipped && e.stage==='badge' && e.state!=='skipped') continue;
-      v.stages[e.stage]={state:e.state,note:e.note||'',legacy:e.legacy};
+      if(e.stage==='analysis' && e.note?.startsWith('Assessment: ')){
+        v.assessment=e.note.slice('Assessment: '.length);
+      } else {
+        v.stages[e.stage]={state:e.state,note:e.note||'',legacy:e.legacy,assessment:e.stage==='badge'?e.meta:undefined};
+      }
       if((e.stage==='extract'||e.stage==='analysis')&&e.state==='running'){calls++;v.called[e.stage]=true;}
       if(e.stage==='serper'&&e.state==='running') searches++;
       if(e.stage==='badge'&&e.state==='done') badges++;
@@ -91,7 +97,20 @@ function compute(T){
 }
 
 function render(){
-  const T=now, r=compute(T);
+  const T=now;
+  const time=formatTime(T);
+  if($('clock').textContent!==time) $('clock').textContent=time;
+  if(mode==='replay') $('scrub').value=END() ? Math.min(100,(T/END())*100) : 0;
+  let low=0, high=events.length;
+  while(low<high){
+    const middle=(low+high)>>>1;
+    if(events[middle].t<=T) low=middle+1;
+    else high=middle;
+  }
+  if(!gridDirty && paintedCount===low) return;
+  gridDirty=false;
+  paintedCount=low;
+  const r=compute(T);
   $('sSeen').textContent=r.seen;$('sCalls').textContent=r.calls;$('sSearch').textContent=r.searches;$('sAvoid').textContent=r.avoid;$('sSkip').textContent=r.skip;$('sBadge').textContent=r.badges;
   const g=$('grid');
   g.style.gridTemplateColumns='minmax(108px,1fr) '+STAGES.map((_,i)=>'minmax(82px,1fr)'+(i<STAGES.length-1?' 16px':'')).join(' ');
@@ -99,7 +118,11 @@ function render(){
   let h='<div></div>';
   GROUPS.forEach((G,gi)=>{h+='<div class="gh" style="--gc:'+G.c+';grid-column:span '+(G.st.length*2-1)+'">'+G.t+'<small>'+G.sub+'</small></div>';if(gi<GROUPS.length-1)h+='<div></div>';});
   h+='<div class="h">Video</div>';
-  STAGES.forEach((s,i)=>{h+='<div class="h">'+STAGE_NAMES[s][0]+'<small>'+STAGE_NAMES[s][1]+'</small></div>';if(i<STAGES.length-1)h+='<div></div>';});
+  STAGES.forEach((s,i)=>{
+    const title=s==='analysis' && strict ? 'Assessment' : STAGE_NAMES[s][0];
+    h+='<div class="h">'+title+'<small>'+STAGE_NAMES[s][1]+'</small></div>';
+    if(i<STAGES.length-1)h+='<div></div>';
+  });
   for(const id of r.order){
     const v=r.V[id];
     const act=!v.skipped&&STAGES.some(s=>v.stages[s]&&v.stages[s].state==='running');
@@ -107,6 +130,11 @@ function render(){
     STAGES.forEach((s,i)=>{
       let c=v.stages[s]||{state:'idle',note:''};
       let cls='s-'+c.state, name=STATE_NAMES[c.state]||c.state;
+      if(s==='analysis'&&strict){
+        const badge=v.stages.badge;
+        const assessment=v.assessment || badge?.assessment || c.note || badge?.legacy;
+        if(assessment){name=assessment;c={...c,note:''};}
+      }
       if(s==='badge'&&c.state==='done'){cls=/misinfo/i.test(c.note)?'b-misinfo':'b-trusted';name=c.note;}
       else if(s==='badge'&&c.state==='nobadge'){ if(strict){name='No badge';} else {name=c.legacy||'Assessment inconclusive'; c={...c,note:'neutral status badge'};} }
       else if(s==='badge'&&c.state==='skipped'){name='No badge';}
@@ -119,44 +147,86 @@ function render(){
   }
   g.innerHTML=h;
   const L=$('log'); L.innerHTML=r.log.slice(-40).reverse().map(e=>'<div><b>'+e.t.toFixed(3)+' s</b> '+esc(e.video)+' · '+esc(e.stage)+' → '+(e.state==='skipped'?'<u>'+esc(STATE_NAMES[e.state])+'</u>':e.state==='failed'?'<i>'+esc(STATE_NAMES[e.state])+'</i>':esc(STATE_NAMES[e.state]||e.state))+(e.note?' ('+esc(e.note)+')':'')+'</div>').join('');
-  $('clock').textContent=formatTime(T);
-  if(mode==='replay') $('scrub').value=END() ? Math.min(100,(T/END())*100) : 0;
 }
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 
-function tick(ts){
-  if(mode==='replay'&&playing){
-    now+=(ts-last)/1000*speed; if(now>=END()){now=END();playing=false;$('play').textContent='Play';}
-  } else if(mode==='live'){ now=live.length ? live.at(-1).t+(performance.now()-liveAnchor)/1000 : 0; }
-  last=ts; render(); requestAnimationFrame(tick);
+function scheduleRender(){
+  if(pendingFrame) return;
+  pendingFrame=true;
+  requestAnimationFrame(ts=>{
+    pendingFrame=false;
+    if(mode==='replay'&&playing){
+      now=Math.min(END(),now+Math.max(0,ts-last)/1000*speed);
+      if(now>=END()) playing=false;
+      $('play').textContent=playing?'Pause':'Play';
+    }
+    last=ts;
+    render();
+    if(mode==='replay'&&playing) scheduleRender();
+  });
 }
-requestAnimationFrame(ts=>{last=ts;tick(ts)});
 
-$('play').onclick=()=>{ if(now>=END()) now=0; playing=!playing; $('play').textContent=playing?'Pause':'Play'; };
-$('restart').onclick=()=>{now=0;playing=true;$('play').textContent='Pause';};
-$('scrub').oninput=e=>{playing=false;$('play').textContent='Play';now=e.target.value/100*END();};
+function startReplay(){
+  last=performance.now();
+  playing=END()>0;
+  $('play').textContent=playing?'Pause':'Play';
+  scheduleRender();
+}
+
+$('play').onclick=()=>{
+  if(playing){
+    playing=false;
+    $('play').textContent='Play';
+  } else {
+    if(now>=END()) now=0;
+    startReplay();
+  }
+};
+$('restart').onclick=()=>{
+  if(mode==='live') reconnect();
+  else {now=0;startReplay();}
+};
+$('scrub').oninput=e=>{
+  playing=false;
+  $('play').textContent='Play';
+  now=e.target.value/100*END();
+  scheduleRender();
+};
 $('speed').onclick=()=>{speed=speed===1?2:speed===2?4:1;$('speed').textContent=speed+'x';};
 
 function setMode(m){
   mode=m; $('mReplay').classList.toggle('on',m==='replay'); $('mLive').classList.toggle('on',m==='live');
   $('replayCtl').style.display=m==='replay'?'flex':'none'; $('liveCtl').style.display=m==='live'?'flex':'none';
   $('modeNote').textContent=m==='replay'?(replay[0]===SAMPLE[0]?'Replay of an illustrative session (demo timescale)':'Replay of imported session'):'Live events from the extension and backend';
-  if(m==='live'){events=live;now=live.at(-1)?.t ?? 0;} else {events=replay;now=0;playing=false;$('play').textContent='Play';}
+  playing=false;
+  if(m==='live'){events=live;now=live.at(-1)?.t ?? 0;}
+  else {events=replay;now=0;$('play').textContent='Play';}
+  gridDirty=true;
+  scheduleRender();
 }
 $('mReplay').onclick=()=>setMode('replay');
 $('mLive').onclick=()=>setMode('live');
 $('sample').onclick=()=>{imported=null;replay=SAMPLE.slice();setMode('replay');$('fileStatus').textContent='';};
 
 const {valid, parseEvents}=globalThis.TrustikDashboardEvents;
-function push(event){
-  if(valid(event)) {
-    const last=live.at(-1);
-    live.push(event);
-    if(last && event.t<last.t) live.sort((a,b)=>a.t-b.t);
-    else liveAnchor=performance.now();
-    $('liveState').textContent='Receiving extension events';
+let recording;
+function receiveEvents(batch, replace=false){
+  const incoming=batch.filter(valid);
+  const oldTail=replace ? undefined : live.at(-1);
+  if(replace){
+    live.length=0;
+    if(mode==='live') gridDirty=true;
   }
+  for(const event of incoming) live.push(event);
+  if(oldTail && incoming.some(event=>event.t<oldTail.t)) live.sort((a,b)=>a.t-b.t);
+  if(mode==='live' && (replace || incoming.length)){
+    now=live.at(-1)?.t ?? 0;
+    scheduleRender();
+  }
+  $('liveState').textContent=recording===false?'Connected · recording is off':
+    live.length?'Receiving extension events':'Connected · waiting for events';
 }
+function push(event){receiveEvents([event]);}
 window.TrustikDashboard={push};
 
 $('import').onchange=async ({target})=>{
@@ -186,21 +256,35 @@ $('export').onclick=()=>{
 };
 const runtime=globalThis.chrome?.runtime;
 if(runtime?.id){
+  let port, retry;
   function connect() {
-    const port=runtime.connect({name:'trustik-dashboard'});
+    clearTimeout(retry);
+    const previous=port;
+    port=null;
+    previous?.disconnect();
+    $('liveState').textContent='Connecting to extension…';
+    let current;
+    try {
+      current=runtime.connect({name:'trustik-dashboard'});
+    } catch {
+      retry=setTimeout(connect,1000);
+      return;
+    }
+    port=current;
     let first=true;
-    port.onMessage.addListener(batch=>{
-      if(first) {
-        live.length=0;
-        first=false;
-      }
-      batch.forEach(event=>window.TrustikDashboard.push(event));
+    current.onMessage.addListener(batch=>{
+      if(port!==current || !Array.isArray(batch)) return;
+      receiveEvents(batch,first);
+      first=false;
     });
-    port.onDisconnect.addListener(()=>{
+    current.onDisconnect.addListener(()=>{
+      if(port!==current) return;
+      port=null;
       $('liveState').textContent='Reconnecting to extension…';
-      setTimeout(connect,1000);
+      retry=setTimeout(connect,1000);
     });
   }
+  reconnect=connect;
   connect();
   $('recordSetting').hidden=false;
   const flag=$('recordEvents');
@@ -210,8 +294,10 @@ if(runtime?.id){
         ? {type:'SET_SETTINGS',v:1,patch}
         : {type:'GET_SETTINGS',v:1});
       if(!response?.ok) throw new Error('Settings unavailable');
-      flag.checked=response.settings.enableDashboardEvents===true;
+      recording=response.settings.enableDashboardEvents===true;
+      flag.checked=recording;
       flag.disabled=false;
+      if(port) receiveEvents([]);
     } catch {
       $('liveState').textContent='Dashboard settings unavailable.';
     }
@@ -224,6 +310,13 @@ if(runtime?.id){
 } else {
   $('liveState').textContent='Open from the extension for live events.';
 }
-$('bStrict').onclick=()=>{strict=true;$('bStrict').classList.add('on');$('bLegacy').classList.remove('on');};
-$('bLegacy').onclick=()=>{strict=false;$('bLegacy').classList.add('on');$('bStrict').classList.remove('on');};
-setMode('replay');
+function setStrict(value){
+  strict=value;
+  $('bStrict').classList.toggle('on',value);
+  $('bLegacy').classList.toggle('on',!value);
+  gridDirty=true;
+  scheduleRender();
+}
+$('bStrict').onclick=()=>setStrict(true);
+$('bLegacy').onclick=()=>setStrict(false);
+setMode(runtime?.id?'live':'replay');

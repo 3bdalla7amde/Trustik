@@ -71,7 +71,7 @@ input[type=range]{flex:1;min-width:140px;accent-color:var(--pink)}
     <h1>Trustik <b>Live Pipeline</b></h1>
     <div class="sub" id="modeNote">Multimodal claim-verification pipeline: per-video progress</div>
   </div>
-  <div style="display:flex;gap:8px;flex-wrap:wrap"><div class="seg" role="group" aria-label="Badge policy"><button id="bStrict" class="on" title="v0.4: only two badges">Strict badges</button><button id="bLegacy" title="v0.3 style neutral status badges">Legacy badges</button></div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="restart">Restart</button><div class="seg" role="group" aria-label="Badge policy"><button id="bStrict" class="on" title="v0.4: only two badges">Strict badges</button><button id="bLegacy" title="v0.3 style neutral status badges">Legacy badges</button></div>
   <div class="seg" role="group" aria-label="Mode">
     <button id="mReplay" class="on">Replay</button>
     <button id="mLive">Live</button>
@@ -91,7 +91,6 @@ input[type=range]{flex:1;min-width:140px;accent-color:var(--pink)}
 
 <section class="ctl" id="replayCtl">
   <button class="btn pk" id="play">Play</button>
-  <button class="btn" id="restart">Restart</button>
   <button class="btn" id="sample">Sample</button>
   <label>Load replay <input type="file" id="import" accept=".json,application/json"></label>
   <input type="range" id="scrub" min="0" max="100" value="0" aria-label="Timeline">
@@ -111,7 +110,7 @@ input[type=range]{flex:1;min-width:140px;accent-color:var(--pink)}
 </div>
 
 <details class="note" style="margin-top:12px"><summary style="cursor:pointer;color:var(--text)">Every badge the extension can show</summary>
-<p><b>Strict mode (v0.4 flags on):</b> only <span style="color:var(--cyan)">Trusted</span> and <span style="color:var(--pink)">Misinformation detected</span>. Every other outcome shows no badge.</p>
+<p><b>Strict mode (v0.4 flags on):</b> the assessment appears in Evidence analysis. Only <span style="color:var(--cyan)">Trusted</span> and <span style="color:var(--pink)">Misinformation detected</span>. Every other outcome shows no badge.</p>
 <p><b>Legacy mode (v0.4 flags off, v0.3.3 behaviour):</b> besides the two verdicts (shown as "Evidence supports the main transcript claims" / "Evidence contradicts a main transcript claim"), neutral status badges appear: Video captured, Looking for a transcript, Transcript unavailable, No TikTok captions available, Could not load TikTok captions, Transcript ready for analysis, Analysis queued, Analyzing the transcript, Waiting to retry analysis, Retrying analysis, Analysis incomplete, Analysis failed, Assessment inconclusive, Transcript not assessed, Synthetic test result. Videos with no checkable claims show nothing in either mode.</p></details>
 <div class="log" id="log" aria-live="polite"></div>
 <p class="note"><b>Method.</b> Text is acquired from the cheapest reliable source first: native captions, then local speech recognition, then local OCR. Absence of a source triggers a fallback, which is the designed behaviour. Gemini first extracts the central claims. Evidence is then retrieved (Serper search, httpx page fetch, Crawl4AI text extraction when simpler extraction is insufficient), and a second Gemini call analyses each claim against that evidence. When a viewer moves on, queued local work is skipped; a paid call already in flight completes and is stored, but no further stage starts and nothing is shown. Only two verdicts are ever displayed (Trusted, Misinformation detected); every other outcome withholds the badge.</p>

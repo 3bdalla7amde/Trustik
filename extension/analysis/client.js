@@ -1,3 +1,4 @@
+import '../ui/assessment-copy.js';
 // Analyzer client: one video, one transcript, one request (contract #/$defs/AnalyzeRequest).
 // Never throws: any failure becomes a status:"failed" response so the pipeline always ends in a defined state.
 import { realClock } from '../core/clock.js';
@@ -265,7 +266,11 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
           if (['extract', 'serper', 'fetch', 'crawl', 'analysis'].includes(event?.stage) &&
               ['running', 'done', 'failed', 'skipped', 'na'].includes(event.state) &&
               Number.isFinite(event.at_ms)) {
-            report(event.stage, event.state, localTime(event.at_ms));
+            const note = event.stage === 'analysis' &&
+                ['trusted', 'misinformation', 'needs_double_check', 'unassessed'].includes(event.assessment)
+              ? 'Assessment: ' + globalThis.TikTrustAssessmentCopy.finding(event.assessment)
+              : undefined;
+            report(event.stage, event.state, localTime(event.at_ms), note);
           }
         }
         reportSkip();

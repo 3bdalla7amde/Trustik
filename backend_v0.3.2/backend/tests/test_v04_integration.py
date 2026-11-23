@@ -216,3 +216,29 @@ async def test_dashboard_reads_paid_completion_after_skip_without_private_data(m
         assert (started['stage'], started['state']) == ('extract', 'running')
         assert (ended['stage'], ended['state']) == ('extract', 'done')
         assert started['at_ms'] < batch['skip_at_ms'] < ended['at_ms'] <= batch['server_at_ms']
+
+@pytest.mark.asyncio
+async def test_dashboard_records_policy_assessment_before_returning_result(monkeypatch):
+    from app.providers import MockGemini
+
+    model = MockGemini('no_claims', 0)
+    monkeypatch.setattr('app.main.create_reasoner', lambda *args, **kwargs: model)
+    app = create_app(cfg('live', gemini_api_key='test', event_log_path=None))
+    headers = {'X-TikTrust-Session': 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+               'X-TikTrust-Async': '1', 'X-TikTrust-Dashboard': '1'}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        pending = await client.post('/v1/analyze', json=REQ, headers=headers)
+        assert pending.status_code == 202
+        url = '/v1/jobs/' + pending.json()['job_id']
+        for _ in range(100):
+            batch = (await client.get(url + '/dashboard', headers=headers)).json()
+            if batch['done']:
+                break
+            await asyncio.sleep(.01)
+        result = (await client.get(url, headers=headers)).json()
+        assert result['status'] == 'no_checkable_claims'
+        event = batch['events'][-1]
+        assert event['stage'] == 'analysis'
+        assert event['state'] == 'done'
+        assert event['assessment'] == result['video_assessment']['label'] == 'unassessed'
+        assert batch['events'][-2]['at_ms'] <= event['at_ms'] <= batch['server_at_ms']

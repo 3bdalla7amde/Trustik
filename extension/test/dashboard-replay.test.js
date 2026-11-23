@@ -36,3 +36,52 @@ test('imported replay shortens inactive gaps and keeps video IDs out of card lab
   assert.doesNotMatch(grid, /class="t"[^>]*>[^<]*7709839847650123456/);
 });
 
+
+test('extension opens in Live and Restart reconnects without rebuilding the idle grid', async () => {
+  const html = await readFile(new URL('../debug/pipeline-dashboard.html', import.meta.url), 'utf8');
+  const elements = new Map([...html.matchAll(/id="([^"]+)"/g)].map(([, id]) => [id, {
+    style: {}, classList: { add() {}, remove() {}, toggle() {} },
+  }]));
+  const frames = [];
+  const ports = [];
+  const runtime = {
+    id: 'test-extension',
+    connect() {
+      const port = { onMessage: { addListener(fn) { port.receive = fn; } },
+        onDisconnect: { addListener(fn) { port.close = fn; } }, disconnect() { port.close(); } };
+      ports.push(port);
+      return port;
+    },
+    async sendMessage() { return { ok: true, settings: { enableDashboardEvents: true } }; },
+  };
+  let writes = 0;
+  let grid = '';
+  Object.defineProperty(elements.get('grid'), 'innerHTML', {
+    set(value) { grid = value; writes++; },
+  });
+  const context = vm.createContext({
+    chrome: { runtime }, document: { getElementById: id => elements.get(id) }, window: {},
+    requestAnimationFrame: callback => { frames.push(callback); return frames.length; },
+    performance: { now: () => 0 }, setTimeout, clearTimeout,
+  });
+  for (const [, file] of html.matchAll(/<script src="([^"]+)"/g)) {
+    vm.runInContext(await readFile(new URL('../debug/' + file, import.meta.url), 'utf8'), context);
+  }
+  assert.equal(elements.get('liveCtl').style.display, 'flex');
+  assert.doesNotMatch(html.match(/<section class="ctl" id="replayCtl">[\s\S]*?<\/section>/)[0], /id="restart"/);
+  ports[0].receive([
+    { t: 0, video: '1', stage: 'feed', state: 'done' },
+    { t: 1, video: '1', stage: 'analysis', state: 'done', note: 'Assessment: Assessment inconclusive' },
+  ]);
+  frames.shift()(0);
+  assert.equal(frames.length, 0);
+  assert.equal(writes, 1);
+  assert.match(grid, /Assessment inconclusive/);
+  assert.doesNotMatch(grid, /No badge/);
+  ports[0].receive([{ t: 2, video: '1', stage: 'badge', state: 'nobadge' }]);
+  frames.shift()(0);
+  assert.match(grid, /Assessment inconclusive[\s\S]*No badge/);
+  assert.equal(frames.length, 0);
+  elements.get('restart').onclick();
+  assert.equal(ports.length, 2);
+});

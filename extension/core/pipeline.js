@@ -305,8 +305,8 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       const started = clock.now();
       const result = await analyzer.analyze(rec, {
         visitSignal: controller?.signal,
-        onDashboardStage: dashboardRow ? (stage, state, time) =>
-          dashboard.serverStage(dashboardRow, stage, state, time) : undefined,
+        onDashboardStage: dashboardRow ? (stage, state, time, note) =>
+          dashboard.serverStage(dashboardRow, stage, state, time, note) : undefined,
         visit: controller?.visit,
         canPublishProgress: controller ? () => canUpdate(controller.visit) && !controller.signal.aborted : undefined,
         onClaimsExtracted() {
@@ -337,6 +337,8 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
         const legacy = placement.display({ ...candidate, v04: false }, id);
         dashboard.emit(dashboardRow, 'badge', strict ? 'done' : 'nobadge', strict?.text, {
           ...(legacy?.text ? { legacy: legacy.text } : {}),
+          ...(result.video_assessment?.label
+            ? { meta: globalThis.TikTrustAssessmentCopy.finding(result.video_assessment.label) } : {}),
         });
       }
       if (controller) rec.analysis_visit = controller.visit;
