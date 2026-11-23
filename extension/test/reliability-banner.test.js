@@ -1,0 +1,243 @@
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import '../ui/assessment-copy.js';
+import '../reliability-banner/placement.js';
+import '../capture/feed-core.js';
+import { orderVideos, resolveCurrent } from '../debug/video-order.js';
+
+const { owner, display, createCoverIndex, currentVideo } = globalThis.TikTrustBannerPlacement;
+const origin = 'https://www.tiktok.com';
+const a = '7000000000000000001';
+const b = '7000000000000000002';
+const link = id => `/@creator/video/${id}`;
+
+test('creator and caption can pin a likely row but a duplicate stays unresolved', () => {
+  const current = { id: null, state: 'playing', creator: 'creator', caption: 'A caption' };
+  const record = { video_id: a, metadata: { author_unique_id: 'Creator', description: 'A caption ' } };
+  assert.deepEqual(resolveCurrent([record], current), { ...current, id: a, inferred: true });
+  assert.equal(resolveCurrent([record, { ...record, video_id: b }], current).id, null);
+  assert.equal(resolveCurrent([record], { ...current, caption: 'A' }).id, null);
+});
+
+test('current video follows the visible player as playback changes', () => {
+  function card(id, paused, top, bottom) {
+    const player = { paused, ended: false, getBoundingClientRect: () => ({ top, bottom, height: bottom - top }) };
+    return { player, querySelector: selector => selector === 'video' ? player : description([link(id)]) };
+  }
+  const first = card(a, true, 0, 500);
+  const second = card(b, false, 500, 900);
+  const doc = { querySelectorAll: () => [first, second] };
+  assert.deepEqual(currentVideo(doc, origin, 800), { id: b, state: 'playing' });
+  first.player.paused = false;
+  second.player.paused = true;
+  assert.deepEqual(currentVideo(doc, origin, 800), { id: a, state: 'playing' });
+  assert.deepEqual(currentVideo(doc, origin + link(b), 800), { id: b, state: 'open' });
+});
+
+test('new batches append and rows preserve the feed order within each batch', () => {
+  const row = (video_id, received_at, item_index) => ({
+    video_id, provenance: [{ received_at, item_index, batch_id: String(received_at) }],
+  });
+  const rows = [row('third', 2, 2), row('first', 2, 0), row('older', 1, 0), row('second', 2, 1)];
+  assert.deepEqual(orderVideos(rows).map(r => r.video_id), ['older', 'first', 'second', 'third']);
+});
+
+test('a shared visible player resolves its tagged video through nested feed wrappers', () => {
+  const tagged = { getAttribute: () => a };
+  const player = {
+    paused: false, ended: false, closest: selector => selector.includes('tiktrust') ? tagged : null,
+    getBoundingClientRect: () => ({ top: 0, bottom: 500, height: 500 }),
+  };
+  const wrapper = { querySelector: selector => selector === 'video' ? player : null };
+  const doc = { querySelectorAll: () => [wrapper, { ...wrapper }] };
+  assert.deepEqual(currentVideo(doc, origin, 800), { id: a, state: 'playing' });
+});
+
+test('the paused feed player can be identified from its XGPlayer wrapper', () => {
+  const card = (id, top) => ({ querySelector: selector => selector === 'video' ? {
+    paused: true, closest: () => ({ id: `xgwrapper-0-${id}` }),
+    getBoundingClientRect: () => ({ top, bottom: top + 650, height: 650 }),
+  } : null });
+  const doc = { querySelectorAll: () => [card(a, 16), card(b, 687)] };
+  assert.deepEqual(currentVideo(doc, origin, 800), { id: a, state: 'in_view' });
+});
+
+function description(links, count = 1) {
+  return { closest: () => ({
+    querySelectorAll: selector => selector.startsWith('a[')
+      ? links.map(href => ({ getAttribute: () => href }))
+      : Array(count).fill({}),
+  }) };
+}
+
+test('placement requires an unambiguous video link in the description card', () => {
+  assert.equal(owner(description([link(a), link(a)]), origin), a);
+  assert.equal(owner(description([link(a), link(b)]), origin), null);
+  assert.equal(owner(description([link(a)], 2), origin), null);
+  assert.equal(owner(description([`https://example.com${link(a)}`]), origin), null);
+  assert.equal(owner(description([]), origin), null);
+});
+
+test('a captured cover resolves a linkless card across CDN renditions but rejects collisions', () => {
+  const path = '/tos-alisg-p-0037/SyntheticObjectKey001';
+  const cover = `https://p16-common-sign.tiktokcdn.com${path}~tplv-tiktokx-origin.image?secret=sample`;
+  const rendered = `https://p19-common-sign.tiktokcdn.com${path}~tplv-tiktokx-resize.jpeg`;
+  const item = globalThis.TTFeedCore.unwrapItem({ id: a, video: { cover } }, 0);
+  assert.equal(item.cover_refs[0].includes('?'), false);
+  const card = { closest: () => ({
+    querySelectorAll: selector => selector.startsWith('a[') ? []
+      : selector.includes('img') ? [{ currentSrc: rendered }] : [{}],
+  }) };
+  const covers = createCoverIndex();
+  assert.equal(owner(card, origin, covers), null);
+  covers.add([item]);
+  assert.equal(owner(card, origin, covers), a);
+  assert.equal(covers.match(['data:image/gif;base64,example']), null);
+  covers.add([{ ...item, id: b }]);
+  assert.equal(owner(card, origin, covers), null);
+});
+
+test('verdict badges require a decisive traced assessment for the matching video', () => {
+  const record = { video_id: a, analysis: { video_id: a, status: 'completed', claims: [] } };
+  for (const [label, color] of [['trusted', 'green'], ['misinformation', 'red']]) {
+    const trusted = label === 'trusted';
+    record.analysis.claims = [{ claim_id: 'central', assessment: { label: trusted ? 'supported' : 'contradicted' } }];
+    record.analysis.video_assessment = {
+      label, rationale: 'Example explanation', main_message_assessed: true, material_claim_ids: ['central'],
+      policy_trace: { trusted_eligible: trusted, misinformation_eligible: !trusted, contradicted_central_claim_ids: ['central'] },
+    };
+    assert.equal(display(record, a).color, color);
+    assert.equal(display(record, a).text, label === 'trusted'
+      ? 'Evidence supports the main transcript claims'
+      : 'Evidence contradicts a main transcript claim');
+    assert.equal(display(record, a).explanation, 'Example explanation');
+  }
+  assert.equal(display(record, b), null);
+  assert.equal(display({ ...record, video_id: b }, b), null);
+  assert.equal(display({ video_id: a }, a), null);
+  for (const label of ['needs_double_check', 'unassessed']) {
+    record.analysis.video_assessment = { label };
+    assert.equal(display(record, a).color, 'neutral');
+  }
+  record.analysis.video_assessment.label = 'trusted';
+  record.analysis.claims = [{ assessment: { label: 'contradicted' } }];
+  assert.deepEqual(display(record, a), { color: 'neutral', text: 'Assessment inconclusive' });
+  record.analysis.claims = [{}];
+  record.analysis.mock = true;
+  assert.deepEqual(display(record, a), { color: 'neutral', text: 'Synthetic test result' });
+  record.analysis.mock = false;
+  for (const status of ['partial', 'failed', 'no_checkable_claims']) {
+    record.analysis.status = status;
+    assert.equal(display(record, a).color, 'neutral');
+  }
+});
+
+test('matched videos show neutral transcript and analysis progress badges', () => {
+  const record = { video_id: a, status: 'no_transcript', timings: { attempts: [
+    { extractor_id: 'native_captions', reason: 'no_caption_track', outcome: 'none' },
+  ] } };
+  assert.deepEqual(display(record, a), { color: 'neutral', text: 'No TikTok captions available' });
+  assert.deepEqual(display({ ...record, status: 'analyzing' }, a), { color: 'neutral', text: 'Analyzing the transcript…' });
+  assert.equal(display(record, b), null);
+});
+
+test('a partial analysis can warn only with a proven central contradiction from the policy', () => {
+  const record = { video_id: a, analysis: {
+    video_id: a, status: 'partial',
+    claims: [{ claim_id: 'central', assessment: { label: 'contradicted' } }],
+    video_assessment: {
+      label: 'misinformation', material_claim_ids: ['central'],
+      policy_trace: { misinformation_eligible: true, contradicted_central_claim_ids: ['central'] },
+      reasons: [
+        { code: 'context_mismatch', explanation: 'Untrusted model interpretation.' },
+        { code: 'central_claim_contradicted', direct_match: true, explanation: 'Direct evidence contradicts the claim.' },
+      ],
+    },
+  } };
+  assert.equal(display(record, a)?.text, 'Evidence contradicts a main transcript claim');
+  assert.deepEqual(display(record, a).reasons.map(reason => reason.explanation), ['Direct evidence contradicts the claim.']);
+  record.analysis.video_assessment.policy_trace.misinformation_eligible = false;
+  assert.deepEqual(display(record, a), { color: 'neutral', text: 'Analysis incomplete' });
+  delete record.analysis.video_assessment.policy_trace;
+  record.analysis.status = 'completed';
+  assert.deepEqual(display(record, a), { color: 'neutral', text: 'Assessment inconclusive' });
+});
+
+test('banner is a sibling of the whole description and scrolls in normal DOM flow', async () => {
+  let nextFrame;
+  const events = new Map();
+  let attached;
+  let shadow;
+  const caption = {
+    isConnected: true,
+    after(host) { attached = host; this.nextElementSibling = host; },
+  };
+  runInNewContext(readFileSync(new URL('../reliability-banner/banner.js', import.meta.url), 'utf8'), {
+    TikTrustAssessmentCopy: globalThis.TikTrustAssessmentCopy,
+    TikTrustBannerPlacement: {
+      descriptions: 'caption', owner: () => a,
+      display: () => ({
+        color: 'green', text: 'Evidence supports the main transcript claims', explanation: 'The evidence supports the central claim.',
+        limitations: ['Only transcript claims were checked.'],
+      }),
+      createCoverIndex: () => ({}),
+      placementFor: () => caption,
+    },
+    document: {
+      body: {},
+      querySelectorAll: () => [caption],
+      createElement: tag => ({
+        tag, style: {}, dataset: {}, children: [], append(...nodes) { this.children.push(...nodes); }, setAttribute() {},
+        attachShadow: () => (shadow = { children: [], append(...nodes) { this.children.push(...nodes); } }),
+      }),
+    },
+    chrome: { runtime: {
+      sendMessage: async () => ({ ok: true }),
+      onMessage: { addListener() {} },
+    } },
+    MutationObserver: class { observe() {} },
+    setInterval() {},
+    addEventListener: (type, callback) => events.set(type, callback),
+    setTimeout: callback => { nextFrame = callback; return 1; },
+    location: { origin: 'https://www.tiktok.com' },
+  });
+  nextFrame();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(attached);
+  const disclosure = shadow.children[1];
+  assert.equal(disclosure.tag, 'details');
+  assert.equal(disclosure.open, false);
+  assert.equal(disclosure.children[0].tag, 'summary');
+  assert.match(disclosure.children[1].children[0].textContent, /covers the transcript/);
+  assert.equal(disclosure.children[1].children[1].textContent, 'The evidence supports the central claim.');
+  assert.equal(disclosure.children[1].children[3].children[0].textContent, 'Only transcript claims were checked.');
+  assert.match(attached.style.cssText, /position:relative/);
+  assert.equal(attached.style.top, undefined);
+  assert.equal(events.has('scroll'), false);
+  events.get('resize')();
+  nextFrame();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(caption.nextElementSibling, attached);
+});
+
+
+test('trusted badge follows the backend material claims when secondary evidence disagrees', () => {
+  const record = { video_id: a, analysis: {
+    video_id: a, status: 'completed', video_assessment: {
+      label: 'trusted', material_claim_ids: ['central'], main_message_assessed: true,
+      policy_trace: { trusted_eligible: true },
+    },
+    claims: [
+      { claim_id: 'central', assessment: { label: 'supported' } },
+      { claim_id: 'secondary', assessment: { label: 'contradicted' } },
+    ],
+  } };
+  assert.equal(display(record, a).text, 'Evidence supports the main transcript claims');
+  record.analysis.status = 'no_checkable_claims';
+  assert.deepEqual(display(record, a), { color: 'neutral', text: 'No checkable claims found' });
+  record.analysis.status = 'completed';
+  record.analysis.video_assessment.material_claim_ids.push('secondary');
+  assert.deepEqual(display(record, a), { color: 'neutral', text: 'Assessment inconclusive' });
+});

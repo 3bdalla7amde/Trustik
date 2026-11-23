@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TikTrust</title>
+  <link rel="stylesheet" href="toolbar.css">
+</head>
+<body>
+  <header class="masthead">
+    <h1 id="viewTitle">TikTrust</h1>
+    <div class="row dashboard-only">
+      <button id="liveUpdates" type="button" aria-pressed="true">Live updates</button>
+      <span id="liveStatus" class="note" role="status">Updating automatically</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="popup-only popup-content" aria-labelledby="popupHeading">
+      <h2 id="popupHeading">Current video</h2>
+      <p id="popupVideoTitle" dir="auto" hidden></p>
+      <p id="popupFinding" role="status">Looking for the current TikTok video…</p>
+      <p id="popupNote" class="note" dir="auto" hidden></p>
+      <button id="openDashboard" type="button" class="primary">Open dashboard</button>
+      <p id="popupError" class="note" role="status" hidden></p>
+    </section>
+
+    <div class="dashboard-only" id="dashboard">
+      <nav class="view-nav" aria-label="Dashboard views">
+        <button id="measurementsTab" type="button" aria-controls="measurements" aria-pressed="true">Research</button>
+        <button id="videosTab" type="button" aria-controls="videoList" aria-pressed="false">Videos</button>
+        <button id="diagnosticsTab" type="button" aria-controls="diagnostics" aria-pressed="false">Diagnostics</button>
+      </nav>
+
+      <section id="measurements" aria-labelledby="researchHeading">
+        <div class="section-heading">
+          <div>
+            <h2 id="researchHeading">Research measurements</h2>
+            <p class="note">Caption coverage, analysis outcomes, timing, and data use for retained feed records.</p>
+          </div>
+          <button id="export" type="button">Export records as JSON</button>
+        </div>
+        <p id="measurementStatus" class="note">Waiting for video records…</p>
+        <details class="methodology">
+          <summary>How measurements are calculated</summary>
+          <p class="note">Latencies show the median, 95th percentile, and sample size. Capture and analysis timings exclude marked restarts and retries. Crawl4AI totals use the final recorded result per video and exclude full analysis cache hits. Page timing includes time spent waiting for retrieval attempts that timed out. HTTP data counts request and decoded response bodies, including polling and retries. Accuracy requires independently labeled claims.</p>
+        </details>
+        <div id="measurementRows"></div>
+      </section>
+
+      <section id="videoList" aria-labelledby="videosHeading" hidden>
+        <h2 id="videosHeading">Captured videos</h2>
+        <p id="currentVideo" class="note">Looking for the current TikTok video…</p>
+        <p id="videoEmpty" class="note" hidden></p>
+        <div class="video-table" id="videoTable" role="region" aria-label="Captured videos table" tabindex="0">
+          <table>
+            <thead><tr>
+              <th scope="col">#</th><th scope="col">Video and creator</th>
+              <th scope="col">Processing</th><th scope="col">Transcript</th><th scope="col">Capture</th>
+            </tr></thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+        <button id="showMoreVideos" type="button" hidden>Show more videos</button>
+      </section>
+
+      <section id="diagnostics" aria-labelledby="diagnosticsHeading" hidden>
+        <h2 id="diagnosticsHeading">Diagnostics</h2>
+        <details class="settings" id="settings" open>
+          <summary>Analysis settings</summary>
+          <div class="row settings-fields">
+            <label>Backend URL <input id="backendUrl" type="url" placeholder="http://127.0.0.1:8000" autocorrect="off" autocapitalize="none" spellcheck="false"></label>
+            <label>Preferred caption languages <input id="languages" type="text" placeholder="Any language if blank"></label>
+            <label title="Concurrent claim extractions. Up to twice this many analyses can be in flight while evidence checks finish.">Parallel claim extractions <input id="concurrency" type="number" min="1" max="4" step="1"></label>
+          </div>
+          <div class="row">
+            <button id="save" type="button" class="primary">Save settings</button>
+            <button id="connectLocal" type="button">Connect local backend</button>
+          </div>
+          <p id="connectionStatus" class="note" role="status"></p>
+        </details>
+        <details id="captureDiagnostics">
+          <summary>Capture diagnostics</summary>
+          <p id="captureStatus" class="note" role="status">Open the dashboard from a TikTok tab to inspect capture.</p>
+          <p id="sessionNumber" class="note">Session number unavailable</p>
+        </details>
+        <div class="feed-controls">
+          <h3>Feed records</h3>
+          <div class="row">
+            <button id="refreshFeed" type="button">Archive and refresh feed</button>
+            <button id="clear" type="button" class="danger">Delete stored videos</button>
+          </div>
+          <p id="feedRefreshStatus" class="note" role="status" hidden></p>
+        </div>
+      </section>
+    </div>
+  </main>
+  <script src="../ui/assessment-copy.js"></script>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

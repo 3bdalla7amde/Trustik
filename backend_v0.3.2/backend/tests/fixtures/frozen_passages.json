@@ -1,0 +1,48 @@
+{
+  "purpose": "Synthetic checker regression inputs. These passages are invented for tests and contain no human evaluation labels.",
+  "passages": {
+    "minutes": {
+      "link": "https://council-minutes.invalid/budget",
+      "title": "Illustrative council minutes",
+      "date": "2026-11-17",
+      "snippet": "Minutes for the November meeting. The council approved the budget on Monday.",
+      "quote": "The council approved the budget on Monday."
+    },
+    "monitor": {
+      "link": "https://observer-record.invalid/budget",
+      "title": "Illustrative independent observer",
+      "date": "2026-11-18",
+      "snippet": "The observer logged the budget vote on Monday. It passed by six votes.",
+      "quote": "The observer logged the budget vote on Monday. It passed by six votes."
+    },
+    "register": {
+      "link": "https://meeting-register.invalid/budget",
+      "title": "Illustrative vote register",
+      "date": "2026-11-17",
+      "snippet": "The Monday session closed without a vote. The budget was approved on Tuesday.",
+      "quote": "The budget was approved on Tuesday."
+    },
+    "observer": {
+      "link": "https://observer-log.invalid/budget",
+      "title": "Illustrative session log",
+      "date": "2026-11-18",
+      "snippet": "Our observer recorded the successful Tuesday budget vote after Monday's postponement.",
+      "quote": "Our observer recorded the successful Tuesday budget vote after Monday's postponement."
+    },
+    "background": {
+      "link": "https://charter.invalid/finance",
+      "title": "Illustrative council charter",
+      "snippet": "The council publishes a budget each year."
+    },
+    "irrelevant": {
+      "link": "https://sports.invalid/schedule",
+      "title": "Illustrative sports schedule",
+      "snippet": "A sports club scheduled a match for Monday."
+    },
+    "uncertain": {
+      "link": "https://meeting-summary.invalid/vote",
+      "title": "Illustrative undated summary",
+      "snippet": "A vote is mentioned without a date or the name of the organization."
+    }
+  }
+}

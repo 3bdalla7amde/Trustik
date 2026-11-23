@@ -1,0 +1,41 @@
+{
+  "_note": "Display names only. Wire labels never change. Extension picks a set by its naming mode.",
+  "labels": [
+    "trusted",
+    "misinformation",
+    "misleading",
+    "trusted_with_minor_misinformation",
+    "partly_verified",
+    "unverified",
+    "unassessed"
+  ],
+  "sets": {
+    "neutral": {
+      "trusted": "Supported",
+      "misinformation": "Contradicted",
+      "partly_verified": "Mixed",
+      "unverified": "Unverified",
+      "unassessed": "Not checkable",
+      "misleading": "Misleading",
+      "trusted_with_minor_misinformation": "Overall trusted with a small misinformation detected"
+    },
+    "friendly": {
+      "trusted": "Reliable",
+      "misinformation": "Misinformation",
+      "partly_verified": "Partly verified",
+      "unverified": "Unverified",
+      "unassessed": "Not checkable",
+      "misleading": "Misleading",
+      "trusted_with_minor_misinformation": "Overall trusted with a small misinformation detected"
+    },
+    "classic": {
+      "trusted": "Trusted",
+      "misinformation": "Misinformation",
+      "partly_verified": "Partly verified",
+      "unverified": "Unverified",
+      "unassessed": "Not checkable",
+      "misleading": "Misleading",
+      "trusted_with_minor_misinformation": "Overall trusted with a small misinformation detected"
+    }
+  }
+}
