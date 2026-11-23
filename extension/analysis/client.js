@@ -28,7 +28,20 @@ export function checkResponse(res, req) {
 
 const defaultId = () => globalThis.crypto?.randomUUID?.() ?? `req_${Date.now()}_${Math.random().toString(36).slice(2)}`;
 
-export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a), clock = realClock, extensionVersion = '0.1.1', newId = defaultId, getNetworkSession = () => null, onNetwork = async () => {}, onProgress = () => {}, retryDelayMs = 10000, sleepImpl = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
+function sleep(ms, signal) {
+  return new Promise(resolve => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    if (signal?.aborted) finish();
+    else signal?.addEventListener('abort', finish, { once: true });
+  });
+}
+
+export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a), clock = realClock, extensionVersion = '0.1.1', newId = defaultId, getNetworkSession = () => null, onNetwork = async () => {}, onProgress = () => {}, retryDelayMs = 10000, sleepImpl = sleep }) {
   const enabled = () => {
     const s = getSettings();
     return !!(s.enabled && s.backendUrl);
@@ -134,35 +147,58 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
         if (!/^[a-f0-9]{32}$/.test(pending?.job_id ?? '') || pending.video_id !== req.video_id || pending.request_id !== req.request_id) {
           return failure(req, 'invalid analysis job', false, 'invalid_response', 'validation');
         }
-        let pollDelay = Math.min(5000, Math.max(250, Number(pending.poll_after_ms) || 1000));
-        if (pending.progress) reportProgress(pending.progress);
-        let pollFailures = 0;
-        for (;;) {
-          await sleepImpl(pollDelay);
-          if (visitSignal?.aborted) {
-            if (session?.id) {
-              const query = new URLSearchParams({ video_id: req.video_id, request_id: req.request_id });
-              await fetchTimed(s.backendUrl.replace(/\/+$/, '') + '/v1/jobs/' + pending.job_id + '/skip?' + query,
-                { method: 'POST', credentials: 'omit' });
-            }
-            return failure(req, 'visit ended', false, 'visit_skipped', 'transport');
+        const jobUrl = s.backendUrl.replace(/\/+$/, '') + '/v1/jobs/' + pending.job_id;
+        let skipRequest;
+        let wake;
+        const abort = () => {
+          if (session?.id) {
+            const query = new URLSearchParams({ video_id: req.video_id, request_id: req.request_id });
+            skipRequest = fetchTimed(jobUrl + '/skip?' + query, { method: 'POST', credentials: 'omit' }).catch(() => {});
           }
-          if (ac.signal.aborted) return failure(req, 'analysis job timed out', true, 'timeout', 'transport');
+          wake?.();
+        };
+        if (visitSignal?.aborted) abort();
+        else visitSignal?.addEventListener('abort', abort, { once: true });
+        const duringVisit = async work => {
+          if (!visitSignal) return work();
+          if (visitSignal.aborted) return;
           try {
-            res = await fetchTimed(s.backendUrl.replace(/\/+$/, '') + '/v1/jobs/' + pending.job_id, { credentials: 'omit' });
-            pollFailures = 0;
-          } catch (error) {
-            // One dropped poll must not throw away a job the backend is still working on.
-            if (ac.signal.aborted || ++pollFailures > 2) throw error;
-            continue;
+            return await Promise.race([new Promise(resolve => { wake = resolve; }), work()]);
+          } finally {
+            wake = undefined;
           }
-          if (res.status !== 202) break;
-          const update = res.json();
-          if (update?.job_id !== pending.job_id) {
-            return failure(req, 'invalid analysis job update', false, 'invalid_response', 'validation');
+        };
+        const skipped = async () => {
+          await skipRequest;
+          return failure(req, 'visit ended', false, 'visit_skipped', 'transport');
+        };
+        try {
+          let pollDelay = Math.min(5000, Math.max(250, Number(pending.poll_after_ms) || 1000));
+          if (pending.progress && !visitSignal?.aborted) reportProgress(pending.progress);
+          let pollFailures = 0;
+          for (;;) {
+            await duringVisit(() => sleepImpl(pollDelay, visitSignal));
+            if (visitSignal?.aborted) return await skipped();
+            if (ac.signal.aborted) return failure(req, 'analysis job timed out', true, 'timeout', 'transport');
+            try {
+              res = await duringVisit(() => fetchTimed(jobUrl, { credentials: 'omit' }));
+              if (visitSignal?.aborted) return await skipped();
+              pollFailures = 0;
+            } catch (error) {
+              // One dropped poll must not throw away a job the backend is still working on.
+              if (ac.signal.aborted || ++pollFailures > 2) throw error;
+              continue;
+            }
+            if (res.status !== 202) break;
+            const update = res.json();
+            if (update?.job_id !== pending.job_id) {
+              return failure(req, 'invalid analysis job update', false, 'invalid_response', 'validation');
+            }
+            pollDelay = Math.min(5000, Math.max(250, Number(update.poll_after_ms) || pollDelay));
+            if (update.progress) reportProgress(update.progress);
           }
-          pollDelay = Math.min(5000, Math.max(250, Number(update.poll_after_ms) || pollDelay));
-          if (update.progress) reportProgress(update.progress);
+        } finally {
+          visitSignal?.removeEventListener('abort', abort);
         }
       }
       const body = res.json();

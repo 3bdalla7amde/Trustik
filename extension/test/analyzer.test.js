@@ -235,3 +235,58 @@ test('a single dropped poll does not discard a running backend job; the server p
   assert.equal(failed.status, 'failed');
   assert.equal(failed.error.retryable, true);
 });
+
+test('visit abort sends exactly one skip while poll sleep is pending', async () => {
+  const visit = new AbortController();
+  const sleeping = Promise.withResolvers();
+  const wake = Promise.withResolvers();
+  let skips = 0;
+  const analyzer = createAnalyzer({
+    getSettings: settings,
+    getNetworkSession: () => ({ id: 'session' }),
+    sleepImpl: () => { sleeping.resolve(); return wake.promise; },
+    fetchImpl: async (url, init) => {
+      if (url.includes('/skip?')) {
+        assert.equal(init.method, 'POST');
+        skips++;
+        return Response.json({});
+      }
+      const { request_id, video_id } = JSON.parse(init.body);
+      return Response.json({ job_id: 'a'.repeat(32), request_id, video_id }, { status: 202 });
+    },
+  });
+  const result = analyzer.analyze(structuredClone(rec), { visitSignal: visit.signal });
+  await sleeping.promise;
+  try {
+    visit.abort();
+    visit.abort();
+    assert.equal(skips, 1);
+    assert.equal((await result).error.code, 'visit_skipped');
+  } finally {
+    wake.resolve();
+    await result;
+  }
+  assert.equal(skips, 1);
+});
+
+test('visit abort after completed polling sends no skip', async () => {
+  const visit = new AbortController();
+  let req;
+  let skips = 0;
+  const analyzer = createAnalyzer({
+    getSettings: settings,
+    getNetworkSession: () => ({ id: 'session' }),
+    sleepImpl: async () => {},
+    fetchImpl: async (url, init) => {
+      if (url.includes('/skip?')) skips++;
+      if (init.body) {
+        req = JSON.parse(init.body);
+        return Response.json({ ...req, job_id: 'a'.repeat(32) }, { status: 202 });
+      }
+      return Response.json(mockResponse(req));
+    },
+  });
+  assert.equal((await analyzer.analyze(structuredClone(rec), { visitSignal: visit.signal })).status, 'completed');
+  visit.abort();
+  assert.equal(skips, 0);
+});
