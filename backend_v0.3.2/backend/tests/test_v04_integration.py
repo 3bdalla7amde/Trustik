@@ -209,7 +209,10 @@ async def test_dashboard_reads_paid_completion_after_skip_without_private_data(m
             if batch['done']:
                 break
             await asyncio.sleep(.01)
-        assert batch == {
-            'done': True, 'skip_cursor': 1,
-            'events': [{'stage': 'extract', 'state': 'running'}, {'stage': 'extract', 'state': 'done'}],
-        }
+        assert batch['done'] is True
+        assert batch['skip_cursor'] == 1
+        started, ended = batch['events']
+        assert set(started) == set(ended) == {'stage', 'state', 'at_ms'}
+        assert (started['stage'], started['state']) == ('extract', 'running')
+        assert (ended['stage'], ended['state']) == ('extract', 'done')
+        assert started['at_ms'] < batch['skip_at_ms'] < ended['at_ms'] <= batch['server_at_ms']

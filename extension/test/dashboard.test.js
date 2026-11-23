@@ -56,3 +56,24 @@ test('late polling preserves the skip boundary until all in-flight searches fini
   const afterSkip = events.slice(events.findIndex(event => event.stage === 'visit') + 1);
   assert.deepEqual(afterSkip.map(event => event.state), ['done', 'done', 'skipped', 'skipped', 'skipped', 'skipped']);
 });
+
+test('replay reads the dashboard export without importing raw records', () => {
+  const event = { t: 2.125, video: '1', stage: 'extract', state: 'running' };
+  const saved = { format: 'trustik-dashboard-v1', records: [{ transcript: 'private' }], events: [event] };
+  assert.deepEqual(parseEvents(JSON.stringify(saved)), [event]);
+  assert.throws(() => parseEvents(JSON.stringify({ ...saved, events: [{ ...event, url: 'private' }] })));
+});
+
+test('late backend observations retain source times and badge decision time', () => {
+  let time = 100;
+  const bus = createDashboardBus({ enabled: () => true, clock: () => time });
+  bus.emit('1', 'feed', 'done');
+  bus.observe('1');
+  time = 106;
+  bus.emit('1', 'badge', 'nobadge');
+  time = 120;
+  bus.serverStage('1', 'extract', 'running', 101.125);
+  bus.serverStage('1', 'extract', 'done', 105.375);
+  bus.serverStage('1', null, null);
+  assert.deepEqual(bus.events().map(({ t }) => t), [0, 1.125, 5.375, 6]);
+});

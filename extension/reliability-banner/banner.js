@@ -162,7 +162,8 @@
       for (const anchor of mounted.keys()) remove(anchor);
     }
     chrome.runtime.sendMessage({ type: 'SHADOW_VISIT', v: 1, session_id: session, video_id: id,
-      timestamp_ms: performance.now(), video_duration_ms: Number.isFinite(player?.duration) ? player.duration * 1000 : null
+      timestamp_ms: performance.now(), observed_at_ms: performance.timeOrigin + performance.now(),
+      video_duration_ms: Number.isFinite(player?.duration) ? player.duration * 1000 : null
     }).then(reply => {
       if (lastVisit !== visit) return;
       if (!reply?.ok) lastVisit = undefined;

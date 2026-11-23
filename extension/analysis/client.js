@@ -238,24 +238,37 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
   async function observeDashboard(jobUrl, session, report, deadline) {
     const signal = AbortSignal.timeout(deadline * 2 + 35000);
     let cursor = 0;
+    let clockOffsetMs;
+    const epoch = () => performance.timeOrigin + performance.now();
     try {
       while (!signal.aborted && getSettings().enableDashboardEvents) {
+        const sent = epoch();
         const response = await fetchImpl(jobUrl + '/dashboard?cursor=' + cursor, {
           credentials: 'omit', signal,
           headers: session?.id ? { 'X-TikTrust-Session': session.id } : {},
         });
+        const received = epoch();
         if (!response.ok) return;
         const batch = await response.json();
-        if (!Array.isArray(batch.events)) return;
+        if (!Array.isArray(batch.events) || !Number.isFinite(batch.server_at_ms)) return;
+        // A fixed midpoint offset preserves all server-side intervals within this job.
+        clockOffsetMs ??= (sent + received) / 2 - batch.server_at_ms;
+        const localTime = ms => (ms + clockOffsetMs) / 1000;
+        const reportSkip = () => {
+          if (cursor === batch.skip_cursor && Number.isFinite(batch.skip_at_ms)) {
+            report('visit', 'skipped', localTime(batch.skip_at_ms));
+          }
+        };
         for (const event of batch.events) {
-          if (cursor === batch.skip_cursor) report('visit', 'skipped');
+          reportSkip();
           cursor++;
           if (['extract', 'serper', 'fetch', 'crawl', 'analysis'].includes(event?.stage) &&
-              ['running', 'done', 'failed', 'skipped', 'na'].includes(event.state)) {
-            report(event.stage, event.state);
+              ['running', 'done', 'failed', 'skipped', 'na'].includes(event.state) &&
+              Number.isFinite(event.at_ms)) {
+            report(event.stage, event.state, localTime(event.at_ms));
           }
         }
-        if (cursor === batch.skip_cursor) report('visit', 'skipped');
+        reportSkip();
         if (batch.done) return;
         await sleepImpl(400, signal);
       }

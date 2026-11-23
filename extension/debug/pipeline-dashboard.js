@@ -118,7 +118,7 @@ function render(){
     });
   }
   g.innerHTML=h;
-  const L=$('log'); L.innerHTML=r.log.slice(-40).reverse().map(e=>'<div><b>'+formatTime(e.t)+'</b> '+esc(e.video)+' · '+esc(e.stage)+' → '+(e.state==='skipped'?'<u>'+esc(STATE_NAMES[e.state])+'</u>':e.state==='failed'?'<i>'+esc(STATE_NAMES[e.state])+'</i>':esc(STATE_NAMES[e.state]||e.state))+(e.note?' ('+esc(e.note)+')':'')+'</div>').join('');
+  const L=$('log'); L.innerHTML=r.log.slice(-40).reverse().map(e=>'<div><b>'+e.t.toFixed(3)+' s</b> '+esc(e.video)+' · '+esc(e.stage)+' → '+(e.state==='skipped'?'<u>'+esc(STATE_NAMES[e.state])+'</u>':e.state==='failed'?'<i>'+esc(STATE_NAMES[e.state])+'</i>':esc(STATE_NAMES[e.state]||e.state))+(e.note?' ('+esc(e.note)+')':'')+'</div>').join('');
   $('clock').textContent=formatTime(T);
   if(mode==='replay') $('scrub').value=END() ? Math.min(100,(T/END())*100) : 0;
 }
@@ -150,8 +150,10 @@ $('sample').onclick=()=>{imported=null;replay=SAMPLE.slice();setMode('replay');$
 const {valid, parseEvents}=globalThis.TrustikDashboardEvents;
 function push(event){
   if(valid(event)) {
+    const last=live.at(-1);
     live.push(event);
-    liveAnchor=performance.now();
+    if(last && event.t<last.t) live.sort((a,b)=>a.t-b.t);
+    else liveAnchor=performance.now();
     $('liveState').textContent='Receiving extension events';
   }
 }
@@ -165,7 +167,8 @@ $('import').onchange=async ({target})=>{
     setMode('replay');
     now=replay.at(-1)?.t ?? 0;
     const recorded=(imported.at(-1)?.t ?? 0)-(imported[0]?.t ?? 0);
-    $('fileStatus').textContent='Loaded '+replay.length+' events. Recorded span: '+formatTime(recorded)+
+    $('fileStatus').textContent=replay.length===0 ? 'No pipeline events were recorded in this file.' :
+      'Loaded '+replay.length+' events. Recorded span: '+formatTime(recorded)+
       (recorded-END()>1 ? '. Replay: '+formatTime(END())+' with inactive gaps shortened.' : '.');
   } catch(error) {
     $('fileStatus').textContent=error instanceof SyntaxError ? 'Invalid JSON.' : error.message;
@@ -183,9 +186,22 @@ $('export').onclick=()=>{
 };
 const runtime=globalThis.chrome?.runtime;
 if(runtime?.id){
-  const port=runtime.connect({name:'trustik-dashboard'});
-  port.onMessage.addListener(batch=>batch.forEach(event=>window.TrustikDashboard.push(event)));
-  port.onDisconnect.addListener(()=>$('liveState').textContent='Disconnected');
+  function connect() {
+    const port=runtime.connect({name:'trustik-dashboard'});
+    let first=true;
+    port.onMessage.addListener(batch=>{
+      if(first) {
+        live.length=0;
+        first=false;
+      }
+      batch.forEach(event=>window.TrustikDashboard.push(event));
+    });
+    port.onDisconnect.addListener(()=>{
+      $('liveState').textContent='Reconnecting to extension…';
+      setTimeout(connect,1000);
+    });
+  }
+  connect();
   $('recordSetting').hidden=false;
   const flag=$('recordEvents');
   async function setting(patch){

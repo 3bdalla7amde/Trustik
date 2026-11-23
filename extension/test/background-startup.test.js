@@ -164,3 +164,34 @@ test('visual OCR gets one schema-shaped evidence pass and unresolved visual cont
     delete globalThis.chrome;
   }
 });
+
+test('dashboard export replays source events after a worker restart', async () => {
+  const { FakeStorage } = await import('./_helpers.js');
+  const { newTimings } = await import('../core/timing.js');
+  await import('../debug/dashboard-events.js');
+  const video_id = '7000000000000000001';
+  const local = new FakeStorage();
+  const session = new FakeStorage();
+  const event = { t: 1.25, video: video_id + ':preload', stage: 'feed', state: 'done' };
+  local.data.settings = { enableDashboardEvents: true };
+  local.data['v:' + video_id] = {
+    video_id, metadata: {}, provenance: [], status: 'no_transcript',
+    timings: newTimings(Date.now()),
+  };
+  session.data.pipeline_dashboard_history = { start: Date.now() / 1000 - 2, events: [event] };
+  let listener;
+  globalThis.chrome = {
+    storage: { local, session },
+    runtime: { getManifest: () => ({ version: '0.4.0' }),
+      onMessage: { addListener(callback) { listener = callback; } } },
+  };
+  try {
+    await import('../background.js?dashboard-history');
+    const response = await new Promise(resolve => listener({ type: 'EXPORT_DASHBOARD', v: 1 }, {}, resolve));
+    assert.equal(response.ok, true);
+    assert.equal(response.file.records[0].video_id, video_id);
+    assert.deepEqual(globalThis.TrustikDashboardEvents.parseEvents(JSON.stringify(response.file)), [event]);
+  } finally {
+    delete globalThis.chrome;
+  }
+});

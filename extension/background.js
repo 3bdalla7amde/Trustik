@@ -20,9 +20,30 @@ const storage = chrome.storage.local;
 const feedSessions = createFeedSessions(storage);
 const settings = createSettings(storage);
 const dashboardPorts = new Set();
+const dashboardStorage = chrome.storage.session;
+const dashboardStorageKey = 'pipeline_dashboard_history';
+let savingDashboard = false;
+let dashboardChanged = false;
+
+async function saveDashboard() {
+  if (!dashboardStorage || savingDashboard) return;
+  savingDashboard = true;
+  try {
+    while (dashboardChanged) {
+      dashboardChanged = false;
+      await dashboardStorage.set({ [dashboardStorageKey]: dashboard.snapshot() });
+    }
+  } catch (error) {
+    console.warn('TikTrust could not save pipeline event history', error);
+  } finally {
+    savingDashboard = false;
+  }
+}
 const dashboard = createDashboardBus({
   enabled: () => settings.get().enableDashboardEvents,
   publish: event => {
+    dashboardChanged = true;
+    void saveDashboard();
     for (const port of dashboardPorts) {
       try { port.postMessage([event]); }
       catch { dashboardPorts.delete(port); }
@@ -31,9 +52,21 @@ const dashboard = createDashboardBus({
 });
 chrome.runtime.onConnect?.addListener(port => {
   if (port.name !== 'trustik-dashboard') return;
-  port.postMessage(dashboard.events());
-  dashboardPorts.add(port);
-  port.onDisconnect.addListener(() => dashboardPorts.delete(port));
+  let disconnected = false;
+  port.onDisconnect.addListener(() => {
+    disconnected = true;
+    dashboardPorts.delete(port);
+  });
+  startup ??= start();
+  void startup.then(error => {
+    if (disconnected || error) return;
+    try {
+      port.postMessage(dashboard.events());
+      dashboardPorts.add(port);
+    } catch {
+      // A dashboard can close while the worker is restoring the session.
+    }
+  });
 });
 const store = createStore({ storage });
 const registry = createRegistry()
@@ -104,7 +137,7 @@ async function runVisual() {
         dashboard.observe(dashboardRow);
       }
       coverage.analysis = await analyzer.analyze(visual, {
-        onDashboardStage: observe ? (stage, state) => dashboard.serverStage(dashboardRow, stage, state) : undefined,
+        onDashboardStage: observe ? (stage, state, time) => dashboard.serverStage(dashboardRow, stage, state, time) : undefined,
         visit, visitSignal: combined, retryTransport: false, canPublishProgress: () => false,
       });
     }
@@ -183,6 +216,14 @@ async function start() {
   let step = 'loading settings';
   try {
     await settings.load();
+    if (dashboardStorage) {
+      try {
+        const saved = await dashboardStorage.get(dashboardStorageKey);
+        dashboard.restore(saved[dashboardStorageKey]);
+      } catch (error) {
+        console.warn('TikTrust could not restore pipeline event history', error);
+      }
+    }
     step = 'loading saved videos';
     await store.load();
     await feedSessions.load();
@@ -259,12 +300,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         const busy = all.filter(record => record.status === 'analyzing').length;
         await feedSessions.shadow(tab, previous => {
           const forecast = shadowVisit(previous, records, msg, opts, busy);
+          const observedAt = Number.isFinite(msg.observed_at_ms) &&
+            Math.abs(Date.now() - msg.observed_at_ms) < 60000 ? msg.observed_at_ms / 1000 : undefined;
           if (opts.enableDashboardEvents && (!opts.enableAdaptiveScheduler || opts.schedulerShadowMode) &&
               forecast && forecast !== previous) {
-            pipeline.dashboardVisit(tab, { ...forecast, session_id: msg.session_id });
+            pipeline.dashboardVisit(tab, { ...forecast, session_id: msg.session_id }, observedAt);
           }
           if (opts.enableAdaptiveScheduler && !opts.schedulerShadowMode && forecast && forecast !== previous) {
-            pipeline.visit(tab, { ...forecast, session_id: msg.session_id });
+            pipeline.visit(tab, { ...forecast, session_id: msg.session_id }, observedAt);
             notify();
           }
           return forecast;
@@ -311,10 +354,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           (opts.enableAdaptiveScheduler && !opts.schedulerShadowMode);
         return sendResponse({ ok: true, video: video && { ...video, v04 } });
       }
+      case MSG.EXPORT_DASHBOARD:
       case MSG.LIST_VIDEOS: {
         const tab = msg.tab_id ?? _sender.tab?.id ?? 0;
         const videos = pipeline.list(1000).map(record => pipeline.getVideo(record.video_id, tab));
-        return sendResponse({ ok: true, session: feedSessions.summary(tab), videos: feedSessions.filter(tab, videos).slice(0, Math.min(Number(msg.limit) || 200, 1000)) });
+        const records = feedSessions.filter(tab, videos).slice(0, Math.min(Number(msg.limit) || 200, 1000));
+        if (msg.type === MSG.EXPORT_DASHBOARD) {
+          const ids = new Set(records.map(record => record.video_id));
+          const events = dashboard.events().filter(event => ids.has(event.video.split(':', 1)[0]));
+          return sendResponse({ ok: true, file: { format: 'trustik-dashboard-v1', records, events } });
+        }
+        return sendResponse({ ok: true, session: feedSessions.summary(tab), videos: records });
       }
       case MSG.RETRY_ANALYSIS:
         return sendResponse({ ok: pipeline.retryAnalysis(String(msg.video_id)) });

@@ -18,7 +18,8 @@
       (stage !== 'badge' || state !== 'done' || ['Trusted', 'Misinformation detected'].includes(note));
   }
   function parseEvents(json) {
-    const events = JSON.parse(json);
+    const file = JSON.parse(json);
+    const events = file?.format === 'trustik-dashboard-v1' ? file.events : file;
     if (!Array.isArray(events)) throw new Error('Expected an array of events.');
     const index = events.findIndex(event => !valid(event));
     if (index !== -1) throw new Error('Invalid event at position ' + (index + 1) + '.');

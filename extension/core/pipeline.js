@@ -72,21 +72,21 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     }
   }
 
-  function dashboardVisit(tab, value) {
+  function dashboardVisit(tab, value, observedAt) {
     if (!getSettings().enableDashboardEvents || !dashboard) return;
     const previous = dashboardVisits.get(tab);
     if (matchesVisit(previous, value)) return;
-    if (previous?.video_id) dashboard.skip(dashboardId(previous.video_id, [tab, previous]));
+    if (previous?.video_id) dashboard.skip(dashboardId(previous.video_id, [tab, previous]), observedAt);
     if (value?.video_id) {
       dashboardVisits.set(tab, value);
-      dashboard.emit(dashboardId(value.video_id, [tab, value]), 'feed', 'done');
+      dashboard.emit(dashboardId(value.video_id, [tab, value]), 'feed', 'done', undefined, undefined, observedAt);
     } else {
       dashboardVisits.delete(tab);
     }
   }
 
-  function visit(tab, value) {
-    dashboardVisit(tab, value);
+  function visit(tab, value, observedAt) {
+    dashboardVisit(tab, value, observedAt);
     if (value) visits.set(tab, value);
     else visits.delete(tab);
     for (const [id, controller] of local) {
@@ -305,8 +305,8 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       const started = clock.now();
       const result = await analyzer.analyze(rec, {
         visitSignal: controller?.signal,
-        onDashboardStage: dashboardRow ? (stage, state) =>
-          dashboard.serverStage(dashboardRow, stage, state) : undefined,
+        onDashboardStage: dashboardRow ? (stage, state, time) =>
+          dashboard.serverStage(dashboardRow, stage, state, time) : undefined,
         visit: controller?.visit,
         canPublishProgress: controller ? () => canUpdate(controller.visit) && !controller.signal.aborted : undefined,
         onClaimsExtracted() {
@@ -397,7 +397,7 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
         store.create(rec);
         dashboard?.emit(dashboardId(rec.video_id), 'feed', 'done', undefined, {
           kind: rec.metadata.video_type === 'photo_carousel' ? 'carousel' : 'video',
-        });
+        }, item.provenance.received_at > 0 ? item.provenance.received_at / 1000 : undefined);
         store.putUrls(rec.video_id, item.track_urls);
         created++;
         if (!adaptive()) startVideo(rec);

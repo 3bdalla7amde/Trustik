@@ -591,8 +591,16 @@ $('connectLocal').addEventListener('click', async () => {
   }
 });
 
-$('export').addEventListener('click', () => {
-  const blob = new Blob([JSON.stringify(videos, null, 2)], { type: 'application/json' });
+$('export').addEventListener('click', async () => {
+  let result;
+  try {
+    result = await send(MSG.EXPORT_DASHBOARD, { tab_id: sourceTabId, limit: 1000 });
+    if (!result?.ok) throw new Error('Export unavailable.');
+  } catch {
+    $('measurementStatus').textContent = 'Could not export records and pipeline events.';
+    return;
+  }
+  const blob = new Blob([JSON.stringify(result.file, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = 'tiktrust-export.json';

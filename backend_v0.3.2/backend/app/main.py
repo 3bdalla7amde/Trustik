@@ -214,7 +214,8 @@ def create_app(config: Settings | None = None, *, transport: httpx.AsyncBaseTran
 
         def trace(event, **fields):
             if dashboard is not None and event == 'dashboard_stage':
-                dashboard.append({'stage': fields['stage'], 'state': fields['state']})
+                dashboard.append({'stage': fields['stage'], 'state': fields['state'],
+                                  'at_ms': dashboard_now_ms()})
                 return
             if event == 'dashboard_stage':
                 return
@@ -279,6 +280,11 @@ def create_app(config: Settings | None = None, *, transport: httpx.AsyncBaseTran
             return fail(payload,code='internal',detail='Analysis storage or execution failed',
                         http_status=500,started=started,retryable=True)
 
+    dashboard_epoch_ms = time.time_ns() / 1_000_000 - time.perf_counter_ns() / 1_000_000
+
+    def dashboard_now_ms():
+        return dashboard_epoch_ms + time.perf_counter_ns() / 1_000_000
+
     dashboard_skips = {}
     dashboard_handles = set()
 
@@ -295,7 +301,7 @@ def create_app(config: Settings | None = None, *, transport: httpx.AsyncBaseTran
                 or request.query_params.get('request_id') != parsed.request_id):
             return JSONResponse(status_code=404, content={'status': 'unavailable'})
         if hasattr(entry[0], 'dashboard_events'):
-            dashboard_skips.setdefault(job_id, len(entry[0].dashboard_events))
+            dashboard_skips.setdefault(job_id, (len(entry[0].dashboard_events), dashboard_now_ms()))
         jobs.skip(job_id)
         return {'job_id': job_id, 'status': 'skipped'}
 
@@ -310,8 +316,9 @@ def create_app(config: Settings | None = None, *, transport: httpx.AsyncBaseTran
                 or not hasattr(entry[0], 'dashboard_events')):
             return JSONResponse(status_code=404, content={'status': 'unavailable'})
         task = entry[0]
+        skip_cursor, skip_at_ms = dashboard_skips.get(job_id, (None, None))
         return {'events': task.dashboard_events[max(0, cursor):], 'done': task.done(),
-                'skip_cursor': dashboard_skips.get(job_id)}
+                'skip_cursor': skip_cursor, 'skip_at_ms': skip_at_ms, 'server_at_ms': dashboard_now_ms()}
 
     @app.get('/v1/jobs/{job_id}')
     async def poll(job_id:str, request:Request):
