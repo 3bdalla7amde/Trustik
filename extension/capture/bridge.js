@@ -34,13 +34,19 @@
     }
     throw new Error('TikTrust worker did not accept feed data');
   }
+  globalThis.tikTrustVisitSession = () => sessionReady ? sessionId : null;
   let delivery = deliver({ type: 'PAGE_SESSION', v: 1, session_id: sessionId });
   let sessionReady = false;
   const announce = () => {
     if (sessionReady) window.postMessage({ __tiktrust: 'BRIDGE_READY', v: 1 }, location.origin);
     window.postMessage({ __tiktrust: 'CAPTURE_PING', v: 1 }, location.origin);
   };
-  delivery.then(reply => { sessionReady = Boolean(reply?.ok); capture.session = sessionReady; announce(); }).catch(() => {});
+  delivery.then(reply => {
+    sessionReady = Boolean(reply?.ok);
+    capture.session = sessionReady;
+    if (sessionReady) window.dispatchEvent(new Event('tiktrust-visit-session-ready'));
+    announce();
+  }).catch(() => {});
   // Re-announce so a late-injected main-world hook still hears readiness (silent once the extension is reloaded).
   setInterval(() => { if (alive()) announce(); }, 1000);
 
