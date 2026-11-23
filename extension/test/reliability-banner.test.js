@@ -128,7 +128,7 @@ test('verdict badges require a decisive traced assessment for the matching video
   record.analysis.mock = true;
   assert.deepEqual(display(record, a), { color: 'neutral', text: 'Synthetic test result' });
   record.analysis.mock = false;
-  for (const status of ['partial', 'failed', 'no_checkable_claims']) {
+  for (const status of ['partial', 'failed']) {
     record.analysis.status = status;
     assert.equal(display(record, a).color, 'neutral');
   }
@@ -165,8 +165,17 @@ test('a partial analysis can warn only with a proven central contradiction from 
   assert.deepEqual(display(record, a), { color: 'neutral', text: 'Assessment inconclusive' });
 });
 
-test('banner is a sibling of the whole description and scrolls in normal DOM flow', async () => {
+test('supported banner mounts beside the description and clears on a no-claims update', async () => {
   let nextFrame;
+  let onMessage;
+  const analysis = {
+    video_id: a, status: 'completed', claims: [{ claim_id: 'central', assessment: { label: 'supported' } }],
+    video_assessment: {
+      label: 'trusted', material_claim_ids: ['central'], main_message_assessed: true,
+      policy_trace: { trusted_eligible: true }, rationale: 'The evidence supports the central claim.',
+      limitations: ['Only transcript claims were checked.'],
+    },
+  };
   const events = new Map();
   let attached;
   let shadow;
@@ -178,10 +187,7 @@ test('banner is a sibling of the whole description and scrolls in normal DOM flo
     TikTrustAssessmentCopy: globalThis.TikTrustAssessmentCopy,
     TikTrustBannerPlacement: {
       descriptions: 'caption', owner: () => a,
-      display: () => ({
-        color: 'green', text: 'Evidence supports the main transcript claims', explanation: 'The evidence supports the central claim.',
-        limitations: ['Only transcript claims were checked.'],
-      }),
+      display,
       createCoverIndex: () => ({}),
       placementFor: () => caption,
     },
@@ -190,12 +196,13 @@ test('banner is a sibling of the whole description and scrolls in normal DOM flo
       querySelectorAll: () => [caption],
       createElement: tag => ({
         tag, style: {}, dataset: {}, children: [], append(...nodes) { this.children.push(...nodes); }, setAttribute() {},
+        remove() { if (caption.nextElementSibling === this) caption.nextElementSibling = null; },
         attachShadow: () => (shadow = { children: [], append(...nodes) { this.children.push(...nodes); } }),
       }),
     },
     chrome: { runtime: {
-      sendMessage: async () => ({ ok: true }),
-      onMessage: { addListener() {} },
+      sendMessage: async () => ({ ok: true, video: { video_id: a, analysis } }),
+      onMessage: { addListener(listener) { onMessage = listener; } },
     } },
     MutationObserver: class { observe() {} },
     setInterval() {},
@@ -220,6 +227,16 @@ test('banner is a sibling of the whole description and scrolls in normal DOM flo
   nextFrame();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(caption.nextElementSibling, attached);
+  analysis.status = 'no_checkable_claims';
+  analysis.claims = [];
+  for (const label of ['trusted', 'unassessed']) {
+    analysis.video_assessment.label = label;
+    onMessage({ type: 'VIDEOS_CHANGED', v: 1 });
+    nextFrame();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(caption.nextElementSibling, null);
+  }
+  assert.equal(display({ video_id: a, status: 'no_checkable_claims' }, a), null);
 });
 
 
@@ -236,7 +253,7 @@ test('trusted badge follows the backend material claims when secondary evidence 
   } };
   assert.equal(display(record, a).text, 'Evidence supports the main transcript claims');
   record.analysis.status = 'no_checkable_claims';
-  assert.deepEqual(display(record, a), { color: 'neutral', text: 'No checkable claims found' });
+  assert.equal(display(record, a), null);
   record.analysis.status = 'completed';
   record.analysis.video_assessment.material_claim_ids.push('secondary');
   assert.deepEqual(display(record, a), { color: 'neutral', text: 'Assessment inconclusive' });
