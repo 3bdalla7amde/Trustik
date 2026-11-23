@@ -126,7 +126,15 @@ async function start() {
     await store.load();
     await feedSessions.load();
     step = 'resuming saved jobs';
-    pipeline.resume();
+    const opts = settings.get();
+    const savedVisits = opts.enableAdaptiveScheduler && !opts.schedulerShadowMode
+      ? feedSessions.tabIds().flatMap(tab => {
+          const session = feedSessions.summary(tab);
+          const active = session?.shadow_visits?.at(-1);
+          return active?.video_id ? [[tab, { ...active, session_id: session.id }]] : [];
+        })
+      : [];
+    pipeline.resume(savedVisits);
     return null;
   } catch (error) {
     startup = undefined;
@@ -243,7 +251,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return sendResponse({ ok: true, settings: settings.get() });
       case MSG.SET_SETTINGS: {
         const updated = await settings.set(msg.patch);
-        pipeline.resume();
+        const opts = settings.get();
+    const savedVisits = opts.enableAdaptiveScheduler && !opts.schedulerShadowMode
+      ? feedSessions.tabIds().flatMap(tab => {
+          const session = feedSessions.summary(tab);
+          const active = session?.shadow_visits?.at(-1);
+          return active?.video_id ? [[tab, { ...active, session_id: session.id }]] : [];
+        })
+      : [];
+    pipeline.resume(savedVisits);
         return sendResponse({ ok: true, settings: updated });
       }
       case MSG.CLEAR_ALL:

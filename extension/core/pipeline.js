@@ -357,7 +357,8 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     return { created, merged };
   }
 
-  function resume() {
+  function resume(savedVisits = []) {
+    for (const [tab, value] of savedVisits) visits.set(tab, value);
     for (const rec of store.all()) {
       if (runtime.get(rec.video_id)?.running || activeAnalyses.has(rec.video_id)) continue;
       if (!['discovered', 'extracting', 'analysis_queued', 'analyzing'].includes(rec.status)) continue;
@@ -371,6 +372,8 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
         else changed(rec);
       }
     }
+    dispatchLocal();
+    if (adaptive()) scheduleAnalysis();
   }
 
   function retryAnalysis(id) {
