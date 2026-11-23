@@ -11,6 +11,7 @@ import { MSG, PROTOCOL_VERSION } from './core/messages.js';
 import { metadataExtractor } from './extractors/metadata.js';
 import { createLocalMediaProviders, createMediaRefs } from './extractors/local-media.js';
 import { createNativeCaptions } from './extractors/native-captions.js';
+import { createMediaClient } from './extractors/media-client.js';
 import { createAnalyzer } from './analysis/client.js';
 import { refreshFeed } from './core/feed-archive.js';
 
@@ -22,13 +23,58 @@ const registry = createRegistry()
   .register(metadataExtractor)
   .register(createNativeCaptions());
 const mediaRefs = createMediaRefs();
-for (const extractor of createLocalMediaProviders({ getRefs: id => mediaRefs.get(id) })) registry.register(extractor);
+for (const extractor of createLocalMediaProviders({ getRefs: id => mediaRefs.get(id), extractMedia: createMediaClient(settings.get) })) registry.register(extractor);
+
+const visualQueue = new Map();
+let visualRunning = null;
+let visualTimer;
+function queueVisual(record, context, signal) {
+  if (!settings.get().enableVisualEnrichment || visualQueue.size >= 8 ||
+      record.visual_coverage || signal?.aborted) return;
+  record.visual_coverage = { status: 'queued', context, material_missing: true };
+  const controller = new AbortController();
+  visualQueue.set(record.video_id, { record, signal, controller });
+  visualTimer ??= setTimeout(runVisual, 500);
+}
+
+async function runVisual() {
+  clearTimeout(visualTimer);
+  visualTimer = undefined;
+  if (visualRunning || !visualQueue.size) return;
+  if (store.all().some(record => record.status === 'extracting')) {
+    visualTimer = setTimeout(runVisual, 500);
+    return;
+  }
+  const [id, { record, signal, controller }] = visualQueue.entries().next().value;
+  visualQueue.delete(id);
+  visualRunning = { id, controller };
+  const deadline = AbortSignal.timeout(125000);
+  const combined = AbortSignal.any([deadline, controller.signal, ...(signal ? [signal] : [])]);
+  try {
+    combined.throwIfAborted();
+    const result = await registry.get('local_ocr').run(record, { signal: combined });
+    record.visual_coverage.status = result.outcome === 'ok' ? 'text_extracted' : 'unavailable';
+    if (result.outcome === 'ok') {
+      record.visual_coverage.artifact = { transcript: result.transcript, ...result.payload };
+    }
+  } catch {
+    record.visual_coverage.status = (signal?.aborted || controller.signal.aborted) ? 'skipped' : 'unavailable';
+  } finally {
+    visualRunning = null;
+    if (store.get(id) === record) {
+      store.touch(id);
+      notify();
+    }
+    if (visualQueue.size) visualTimer = setTimeout(runVisual, 500);
+  }
+}
 
 const analyzer = createAnalyzer({
   getSettings: settings.get,
   extensionVersion: chrome.runtime.getManifest().version,
   onProgress: (record, progress) => {
     record.analysis_progress = progress;
+    if (progress?.visual_context?.needs_visual_context) queueVisual(record, progress.visual_context, pipeline.signalFor(record.video_id));
     store.touch(record.video_id);
     notify();
   },
@@ -60,8 +106,16 @@ const pipeline = createPipeline({
   store, registry, analyzer, getSettings: settings.get, notify,
   isInFeed: id => feedSessions.includes(id),
   feedRank: id => feedSessions.rank(id),
+  onVisual: queueVisual,
+  onVisitChange(isCurrent) {
+    for (const [id, item] of visualQueue) if (item.signal && !isCurrent(id)) item.controller.abort();
+    if (visualRunning && !isCurrent(visualRunning.id)) visualRunning.controller.abort();
+  },
+  onPrimaryLocal: () => visualRunning?.controller.abort(),
   log: (...a) => console.warn('[tiktrust]', ...a),
 });
+
+chrome.tabs?.onRemoved?.addListener(tab => pipeline.endVisit(tab));
 
 let startup;
 async function start() {
@@ -85,7 +139,7 @@ async function start() {
 // being refused: a refused first batch was lost for good, which is how the first pre-rendered
 // videos of the new feed went missing. They run, in arrival order, once the refresh is done.
 let refreshing = null;
-const WAIT_FOR_REFRESH = new Set([MSG.PAGE_SESSION, MSG.DISCOVERED, MSG.ANALYZE_VIDEO, MSG.RETRY_ANALYSIS, MSG.CLEAR_ALL]);
+const WAIT_FOR_REFRESH = new Set(['SHADOW_VISIT', MSG.PAGE_SESSION, MSG.DISCOVERED, MSG.ANALYZE_VIDEO, MSG.RETRY_ANALYSIS, MSG.CLEAR_ALL]);
 const TIKTOK_TABS = ['https://www.tiktok.com/*', 'https://tiktok.com/*'];
 
 async function reloadTikTokTabs() {
@@ -96,6 +150,9 @@ async function reloadTikTokTabs() {
 }
 
 async function runRefresh() {
+  for (const item of visualQueue.values()) item.controller.abort();
+  visualQueue.clear();
+  visualRunning?.controller.abort();
   mediaRefs.clear();
   const files = await refreshFeed({ pipeline, store, downloads: chrome.downloads, sessions: feedSessions });
   // Reload only AFTER the worker is warm and state is clean: the fresh page then meets a ready
@@ -113,12 +170,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     switch (msg.type) {
       case MSG.PAGE_SESSION:
         await feedSessions.begin(_sender.tab?.id ?? 0, msg.session_id);
+        if (settings.get().enableAdaptiveScheduler) pipeline.endVisit(_sender.tab?.id ?? 0);
         notify();
         return sendResponse({ ok: true });
       case 'SHADOW_VISIT': {
         const tab = _sender.tab?.id;
         const opts = settings.get();
-        if (!opts.enabled || !opts.enableAdaptiveScheduler || !opts.schedulerShadowMode ||
+        if (!opts.enabled || !opts.enableAdaptiveScheduler ||
             !Number.isInteger(tab) || !msg.session_id || !feedSessions.accepts(tab, msg.session_id) ||
             !Number.isFinite(msg.timestamp_ms) || msg.timestamp_ms < 0 ||
             (msg.video_id !== null && (typeof msg.video_id !== 'string' || !/^\d{8,}$/.test(msg.video_id)))) {
@@ -130,7 +188,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           return sendResponse({ ok: false });
         }
         const busy = all.filter(record => record.status === 'analyzing').length;
-        await feedSessions.shadow(tab, previous => shadowVisit(previous, records, msg, opts, busy));
+        let forecast;
+        await feedSessions.shadow(tab, previous => (forecast = shadowVisit(previous, records, msg, opts, busy)));
+        if (!opts.schedulerShadowMode && forecast) pipeline.visit(tab, forecast);
         return sendResponse({ ok: true });
       }
       case MSG.DISCOVERED: {
@@ -155,8 +215,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             .map(item => [item.video_id, item.provenance.feed_index])));
         return sendResponse({ ok: true, ...pipeline.ingest(clean) });
       }
-      case MSG.GET_VIDEO:
-        return sendResponse({ ok: true, video: pipeline.getVideo(String(msg.video_id)) });
+      case MSG.GET_VIDEO: {
+        const video = pipeline.getVideo(String(msg.video_id));
+        const opts = settings.get();
+        const v04 = opts.enableMultimodalFallback || opts.enableVisualEnrichment ||
+          (opts.enableAdaptiveScheduler && !opts.schedulerShadowMode);
+        return sendResponse({ ok: true, video: video && { ...video, v04 } });
+      }
       case MSG.LIST_VIDEOS:
         return sendResponse({ ok: true, session: feedSessions.summary(msg.tab_id ?? _sender.tab?.id ?? 0), videos: feedSessions.filter(msg.tab_id ?? _sender.tab?.id ?? 0, pipeline.list(1000)).slice(0, Math.min(Number(msg.limit) || 200, 1000)) });
       case MSG.RETRY_ANALYSIS:
@@ -165,8 +230,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return sendResponse({ ok: pipeline.analyzeSaved(String(msg.video_id)) });
       case MSG.GET_SETTINGS:
         return sendResponse({ ok: true, settings: settings.get() });
-      case MSG.SET_SETTINGS:
-        return sendResponse({ ok: true, settings: await settings.set(msg.patch) });
+      case MSG.SET_SETTINGS: {
+        const updated = await settings.set(msg.patch);
+        pipeline.resume();
+        return sendResponse({ ok: true, settings: updated });
+      }
       case MSG.CLEAR_ALL:
         await store.clearAll();
         return sendResponse({ ok: true });

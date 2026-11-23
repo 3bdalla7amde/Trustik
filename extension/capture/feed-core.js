@@ -101,9 +101,9 @@
         .filter(url => typeof url === 'string').slice(0, 12).map(url => url.split(/[?#]/, 1)[0]),
       media: {
         videoUrl: typeof video.playAddr === 'string' ? video.playAddr : video.playAddr?.urlList?.[0],
-        durationMs: typeof video.duration === 'number' && video.duration > 0 ? video.duration * 1000 : null,
+        durationMs: typeof video.duration === 'number' && video.duration > 0 ? Math.round(video.duration * 1000) : null,
         slideCount: Array.isArray(item.imagePost?.images) ? item.imagePost.images.length : 0,
-        slides: (Array.isArray(item.imagePost?.images) ? item.imagePost.images : []).slice(0, 12)
+        slides: (Array.isArray(item.imagePost?.images) ? item.imagePost.images : []).slice(0, 30)
           .map((slide, index) => ({ index, url: slide?.imageURL?.urlList?.[0] })),
       },
       tracks: normalizeTracks(video),

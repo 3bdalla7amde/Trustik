@@ -34,8 +34,16 @@ class AnalysisJobs:
         self.storage = AnalysisStorage(settings.database_path)
         self.tasks = {}
         self.handles = {}
+        self.skipped = set()
         self.progress = {}
         self.attempt_duration_ms = None
+
+    def skip(self, handle):
+        self.skipped.add(handle)
+
+    def interested(self, key):
+        return any(entry[2] == key and handle not in self.skipped
+                   for handle, entry in self.handles.items())
 
     def poll_status(self, handle, deadline_ms):
         _, submitted_at, key = self.handles[handle]
@@ -94,7 +102,7 @@ class AnalysisJobs:
                 dates.append(datetime.fromisoformat(document.retrieved_at))
         return (datetime.now(timezone.utc) - min(dates)).total_seconds() < self.settings.crawl.cache_ttl_seconds
 
-    def submit(self, request, variant, operation, *, trace=None, session_id=None):
+    def submit(self, request, variant, operation, *, trace=None, session_id=None, cooperative=False):
         key = self.key(request, variant)
         task_key = (key, session_id)
         task = self.tasks.get(task_key)
@@ -102,12 +110,13 @@ class AnalysisJobs:
         if task is None:
             client = getattr(request, 'client', None)
             task = asyncio.create_task(self.execute(
-                task_key, operation, trace=trace, submitted_ms=int(time.time() * 1000),
+                task_key, operation, trace=trace, cooperative=cooperative, submitted_ms=int(time.time() * 1000),
                 active_at_ms=getattr(client, 'active_at_unix_ms', None)))
             self.tasks[task_key] = task
             task.add_done_callback(lambda done: self.tasks.pop(task_key, None) if self.tasks.get(task_key) is done else None)
         now = time.monotonic()
         self.handles = {k: v for k, v in self.handles.items() if now - v[1] < 600}
+        self.skipped.intersection_update(self.handles)
         keep = {entry[2] for entry in self.handles.values()} | set(self.tasks)
         self.progress = {key: value for key, value in self.progress.items() if key in keep}
         handle = uuid.uuid4().hex
@@ -120,9 +129,9 @@ class AnalysisJobs:
                   stats_captured_at_unix=getattr(context, 'stats_captured_at_unix', None))
         return handle, task
 
-    async def execute(self, key, operation, *, trace=None, submitted_ms=None, active_at_ms=None):
+    async def execute(self, key, operation, *, trace=None, cooperative=False, submitted_ms=None, active_at_ms=None):
         try:
-            result = await self._execute(key, operation, trace)
+            result = await self._execute(key, operation, trace, **({'cooperative': True} if cooperative else {}))
             telemetry = getattr(result, 'telemetry', None)
             if isinstance(telemetry, dict):  # lets the client tell whether a result was ready before the video was active
                 served = int(time.time() * 1000)
@@ -145,7 +154,9 @@ class AnalysisJobs:
         finally:
             self.progress.pop(key, None)
 
-    async def _execute(self, key, operation, trace):
+    async def _execute(self, key, operation, trace, cooperative=False):
+        def interested():
+            return not cooperative or self.interested(key)
         started = time.perf_counter()
         lookup = time.perf_counter()
         cached = self.storage.get(key[0])
@@ -169,8 +180,10 @@ class AnalysisJobs:
         all_calls = []
         best = None
 
-        def claims_extracted():
+        def claims_extracted(visual_context=None):
             self.progress[key]['claims_extracted'] = True
+            if visual_context is not None:
+                self.progress[key]['visual_context'] = visual_context.model_dump()
 
         for number in range(2):
             attempt_started = time.monotonic()
@@ -181,7 +194,9 @@ class AnalysisJobs:
             self.progress[key].pop('retry_at', None)
             if trace:
                 trace("attempt_started", attempt=number + 1)
-            result = await operation(claims_extracted)
+            if not interested() and best is not None:
+                break
+            result = await (operation(claims_extracted, interested) if cooperative else operation(claims_extracted))
             duration = (time.monotonic() - attempt_started) * 1000
             if result.status in {'completed', 'no_checkable_claims'}:
                 self.attempt_duration_ms = duration if self.attempt_duration_ms is None else (
@@ -200,14 +215,14 @@ class AnalysisJobs:
             result.telemetry.update(cache={'hit': False, 'lookup_ms': round(cache_ms, 3)},
                                     retry_count=number, attempts=list(attempts), calls=list(all_calls))
             save_started = time.perf_counter()
-            self.storage.save(key[0], result)
+            self.storage.save(key[0] if interested() or result.status == 'completed' else key[0] + ':skipped', result)
             result.telemetry['storage_write_ms'] = round((time.perf_counter() - save_started) * 1000, 3)
             if trace:
                 trace('attempt_finished', attempt=number + 1, analysis_id=result.analysis_id,
                       status=result.status, label=result.video_assessment.label,
                       claims=len(result.claims), duration_ms=round(duration, 3),
                       storage_write_ms=result.telemetry['storage_write_ms'])
-            if result.status not in {'failed', 'partial'}:
+            if not interested() or result.status not in {'failed', 'partial'}:
                 best = result
                 break
             final_review = next((stage for stage in reversed(result.pipeline_stages)
@@ -231,7 +246,7 @@ class AnalysisJobs:
             retry_wait_ms=self.settings.retry_delay_seconds * 1000 if len(attempts) > 1 else 0,
             response_ms=round((time.perf_counter() - started) * 1000, 3),
         )
-        self.storage.save(key[0], best)
+        self.storage.save(key[0] if interested() or best.status == 'completed' else key[0] + ':skipped', best)
         if trace:
             trace('job_finished', analysis_id=best.analysis_id, status=best.status,
                   label=best.video_assessment.label, claims=len(best.claims),

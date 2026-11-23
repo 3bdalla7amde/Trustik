@@ -1,6 +1,6 @@
 // Media URLs live in worker memory only. The allowed CDN suffixes already appear in the manifest.
 const CDN_SUFFIXES = ['tiktokcdn.com', 'tiktokcdn-us.com', 'tiktokv.com'];
-const MAX_SLIDES = 12;
+const MAX_SLIDES = 30;
 const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
 const MAX_TEXT = 20000;
 
@@ -109,7 +109,8 @@ export async function readOrderedSlides({ videoId, refs, signal, detect, fetchIm
     if (url && seen.has(url)) { pages.push({ index, status: 'duplicate', first_index: seen.get(url) }); continue; }
     try {
       const blob = await readMediaBytes(url, signal, MAX_IMAGE_BYTES, fetchImpl);
-      const raw = await detect(blob, signal);
+      const result = await detect(blob, signal);
+      const raw = typeof result === "string" ? result : result?.text;
       signal.throwIfAborted();
       if (typeof raw !== 'string') throw new Error('bad_ocr_output');
       const text = raw.trim();
@@ -120,7 +121,7 @@ export async function readOrderedSlides({ videoId, refs, signal, detect, fetchIm
         if (line) { chars += line.length + (parts.length ? 1 : 0); parts.push(line); }
       }
       seen.set(url, index);
-      pages.push({ index, status: text ? 'ok' : 'empty' });
+      pages.push({ index, status: text ? 'ok' : 'empty', ...(text ? { text: text.slice(0, limit) } : {}), ...(result?.model ? { model: result.model } : {}) });
     } catch {
       signal.throwIfAborted();
       pages.push({ index, status: 'unavailable' });
@@ -134,22 +135,52 @@ export async function readOrderedSlides({ videoId, refs, signal, detect, fetchIm
 
 export function createLocalMediaProviders({ getRefs, transcribe = null,
   detect = typeof globalThis.TextDetector === 'function' && typeof globalThis.createImageBitmap === 'function' ? browserDetect : null,
-  fetchImpl = fetch }) {
+  fetchImpl = fetch, extractMedia = null }) {
+  const readVideo = (refs, signal) => readMediaBytes(refs.videoUrl, signal, 16 * 1024 * 1024, fetchImpl);
+  const localDetect = extractMedia ? async (blob, signal) => {
+    const result = await extractMedia('slide', blob, signal);
+    if (result.status !== 'ok') throw new Error('ocr_unavailable');
+    return result;
+  } : detect;
+  const asr = transcribe ?? (extractMedia && (async (refs, signal) =>
+    extractMedia('asr', await readVideo(refs, signal), signal)));
   return [
     { id: 'local_asr', capability: 'transcript', runtime: 'worker', version: '1', maxConcurrent: 1,
       async run(video, ctx) {
         const refs = getRefs(video.video_id);
         if (!refs || refs.videoId !== video.video_id || !refs.videoUrl) return { outcome: 'none', reason: 'audio_unavailable' };
         if (refs.kind === 'photo_carousel') return { outcome: 'none', reason: 'no_audio' };
-        if (!transcribe) return { outcome: 'none', reason: 'local_asr_unavailable' };
-        const result = await transcribe(refs, ctx.signal);
+        if (!asr) return { outcome: 'none', reason: 'local_asr_unavailable' };
+        let result;
+        try { result = await asr(refs, ctx.signal); }
+        catch {
+          ctx.signal.throwIfAborted();
+          return { outcome: 'none', reason: 'audio_unavailable' };
+        }
+        if (result?.status === 'unavailable') return { outcome: 'none', reason: 'local_asr_unavailable' };
         if (typeof result?.text !== 'string' || !result.text.trim()) return { outcome: 'none', reason: 'no_usable_speech' };
         const text = result.text.trim();
         return { outcome: 'ok', transcript: { text: text.slice(0, MAX_TEXT), source: 'asr',
           language: /^[A-Za-z0-9-]{1,64}$/.test(result.language || '') ? result.language : 'und',
-          completeness: text.length > MAX_TEXT ? 'truncated' : 'unknown' }, payload: { method: 'local_asr' } };
+          completeness: text.length > MAX_TEXT ? 'truncated' : 'unknown' }, payload: { method: 'local_asr', model: result.model, segments: result.segments } };
       } },
     { id: 'local_ocr', capability: 'transcript', runtime: 'worker', version: '1', maxConcurrent: 1,
-      run: (video, ctx) => readOrderedSlides({ videoId: video.video_id, refs: getRefs(video.video_id), signal: ctx.signal, detect, fetchImpl }) },
+      async run(video, ctx) {
+        const refs = getRefs(video.video_id);
+        if (!refs?.videoUrl || refs.kind === 'photo_carousel') {
+          return readOrderedSlides({ videoId: video.video_id, refs, signal: ctx.signal, detect: localDetect, fetchImpl });
+        }
+        if (!extractMedia) return { outcome: 'none', reason: 'ocr_engine_unavailable' };
+        try {
+          const result = await extractMedia('frames', await readVideo(refs, ctx.signal), ctx.signal);
+          if (!result.text?.trim()) return { outcome: 'none', reason: 'ocr_no_usable_text' };
+          return { outcome: 'ok', transcript: { text: result.text, source: 'ocr', language: 'und',
+            completeness: 'unknown' }, payload: { method: 'sampled_frames', model: result.model, frames: result.frames } };
+        } catch {
+          ctx.signal.throwIfAborted();
+          return { outcome: 'none', reason: 'ocr_frames_unavailable' };
+        }
+      },
+    },
   ];
 }

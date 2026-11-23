@@ -73,7 +73,7 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
     error: { code, category, message: `client: ${message}`, retryable },
   });
 
-  async function analyzeOnce(rec, session, reportProgress) {
+  async function analyzeOnce(rec, session, reportProgress, visitSignal) {
     const s = getSettings();
     const req = buildRequest(rec);
     const url = s.backendUrl.replace(/\/+$/, '') + '/v1/analyze';
@@ -123,7 +123,8 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
     try {
       let res = await fetchTimed(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-TikTrust-Async': '1' },
+        headers: { 'Content-Type': 'application/json', 'X-TikTrust-Async': '1',
+          ...(s.enableVisualEnrichment && rec.transcript.source !== 'ocr' ? { 'X-TikTrust-Visual': '1' } : {}) },
         body: JSON.stringify(req),
         credentials: 'omit',
         signal: ac.signal,
@@ -138,6 +139,14 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
         let pollFailures = 0;
         for (;;) {
           await sleepImpl(pollDelay);
+          if (visitSignal?.aborted) {
+            if (session?.id) {
+              const query = new URLSearchParams({ video_id: req.video_id, request_id: req.request_id });
+              await fetchTimed(s.backendUrl.replace(/\/+$/, '') + '/v1/jobs/' + pending.job_id + '/skip?' + query,
+                { method: 'POST', credentials: 'omit' });
+            }
+            return failure(req, 'visit ended', false, 'visit_skipped', 'transport');
+          }
           if (ac.signal.aborted) return failure(req, 'analysis job timed out', true, 'timeout', 'transport');
           try {
             res = await fetchTimed(s.backendUrl.replace(/\/+$/, '') + '/v1/jobs/' + pending.job_id, { credentials: 'omit' });
@@ -179,7 +188,7 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
     }
   }
 
-  async function analyze(rec, { onClaimsExtracted } = {}) {
+  async function analyze(rec, { onClaimsExtracted, visitSignal } = {}) {
     const session = getNetworkSession(rec.video_id);
     let extractionReported = false;
     function reportProgress(progress) {
@@ -190,14 +199,14 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
       onProgress(rec, progress);
     }
     try {
-      let result = await analyzeOnce(rec, session, reportProgress);
+      let result = await analyzeOnce(rec, session, reportProgress, visitSignal);
       const backendRetried = (result.telemetry?.retry_count ?? 0) > 0;
-      if (result.status === 'failed' && result.error?.retryable && !backendRetried && enabled()) {
+      if (result.status === 'failed' && result.error?.retryable && !backendRetried && !visitSignal && enabled()) {
         onProgress(rec, { phase: 'retry_wait', retry_at: Date.now() + retryDelayMs, retry_count: 1 });
         await sleepImpl(retryDelayMs);
         if (enabled()) {
           onProgress(rec, { phase: 'retrying', retry_count: 1 });
-          result = await analyzeOnce(rec, session, reportProgress);
+          result = await analyzeOnce(rec, session, reportProgress, visitSignal);
           result.client_retry_count = 1;
         }
       }

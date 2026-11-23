@@ -15,7 +15,7 @@ import { publicationTime } from './sanitize.js';
 const MAX_PROVENANCE = 50;
 const ANALYSIS_MARKS = ['analyze_sent', 'analyze_received', 'result_ready'];
 
-export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer = null, clock = realClock, getSettings = () => ({}), notify = () => {}, log = () => {}, isInFeed = () => true, feedRank = () => 0 }) {
+export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer = null, clock = realClock, getSettings = () => ({}), notify = () => {}, log = () => {}, isInFeed = () => true, feedRank = () => 0, onVisual = null, onVisitChange = null, onPrimaryLocal = null }) {
   validatePlan(plan);
   const limiter = createLimiter();
   const runtime = new Map(); // video_id -> { t0, reruns, running }
@@ -24,6 +24,45 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
   let epoch = 0; // bumped by reset(): work started in an older epoch must not touch current state
   let dispatchScheduled = false;
   const inflight = new Set();
+  const visits = new Map();
+  const local = new Map();
+  const paid = new Map();
+  const manual = new Set();
+  let quotaUntil = 0;
+  const adaptive = () => getSettings().enableAdaptiveScheduler && !getSettings().schedulerShadowMode;
+  const current = id => [...visits.values()].some(visit => visit.video_id === id);
+  const forecast = (id, field) => [...visits.values()].some(visit => visit[field]?.includes(id));
+  const shouldPay = id => current(id) || manual.has(id) ||
+    (Date.now() >= quotaUntil && forecast(id, 'shadow_analysis_ids'));
+
+  function dispatchLocal() {
+    if (!adaptive()) return;
+    const candidates = orderVideos(store.all()).filter(rec =>
+      isInFeed(rec.video_id) && !rec.transcript && !local.has(rec.video_id) &&
+      (current(rec.video_id) || forecast(rec.video_id, 'shadow_extraction_ids')) &&
+      (!runtime.get(rec.video_id)?.attempted || (current(rec.video_id) && !runtime.get(rec.video_id)?.activeAttempted)));
+    candidates.sort((a, b) => Number(current(b.video_id)) - Number(current(a.video_id)));
+    for (const rec of candidates) {
+      const capacity = getSettings().videoConcurrency || 4;
+      if (local.size >= capacity || (!current(rec.video_id) && local.size >= Math.max(0, capacity - 1))) break;
+      startVideo(rec);
+    }
+  }
+
+  function visit(tab, value) {
+    if (value) visits.set(tab, value);
+    else visits.delete(tab);
+    for (const [id, controller] of local) if (!current(id) && controller.activeVisit) controller.abort();
+    for (const [id, controller] of paid) {
+      if (current(id)) controller.activeVisit = true;
+      else if (controller.activeVisit || !forecast(id, 'shadow_analysis_ids')) controller.abort();
+    }
+    onVisitChange?.(current);
+    const rec = value && store.get(value.video_id);
+    if (rec?.transcript && !rec.analysis) startAnalysis(rec);
+    dispatchLocal();
+    scheduleAnalysis();
+  }
 
   const analyzerEnabled = () => !!(analyzer && analyzer.enabled());
   const rt = (id) => {
@@ -37,6 +76,8 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
   const tOf = (id) => () => round1(clock.now() - rt(id).t0);
 
   function changed(rec) {
+    const settings = getSettings();
+    if (settings.enableMultimodalFallback || settings.enableVisualEnrichment || adaptive()) rec.v04 = true;
     rec.status = deriveStatus(rec, { analyzerEnabled: analyzerEnabled() });
     store.touch(rec.video_id);
     notify(rec);
@@ -55,6 +96,7 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       video_id: item.video_id,
       url: item.url,
       status: 'discovered',
+      ...(adaptive() ? { v04: true } : {}),
       metadata: item.metadata,
       provenance: [item.provenance],
       signals: { has_caption_track: tracks.length > 0, has_speech: null, has_onscreen_text: null },
@@ -81,9 +123,19 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     const r = rt(rec.video_id);
     r.t0 = clock.now();
     r.running = true;
+    onPrimaryLocal?.();
+    let controller;
+    if (adaptive()) {
+      controller = new AbortController();
+      controller.activeVisit = current(rec.video_id);
+      local.set(rec.video_id, controller);
+      r.attempted = true;
+      r.activeAttempted ||= controller.activeVisit;
+    }
     const ctx = {
       plan, video: rec, registry, clock, limiter, store, getSettings,
-      t: tOf(rec.video_id),
+      t: tOf(rec.video_id), signal: controller?.signal,
+      allowMedia: () => !adaptive() || current(rec.video_id),
       hooks: { update: () => changed(rec), transcript: () => onTranscript(rec) },
     };
     return track(
@@ -94,10 +146,16 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
         })
         .finally(() => {
           r.running = false;
+          if (controller?.signal.aborted && !rec.transcript) {
+            r.activeAttempted = false;
+            rec.artifacts = {};
+          }
+          if (local.get(rec.video_id) === controller) local.delete(rec.video_id);
           // After a reset() this record may be an orphan whose id has since been re-ingested:
           // only the record the store currently owns may clean up shared per-id state.
           if (store.get(rec.video_id) === rec) store.delUrls(rec.video_id); // caption URLs are short-lived
           changed(rec);
+          dispatchLocal();
           scheduleAnalysis();
         })
     );
@@ -111,6 +169,13 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
   function startAnalysis(rec) {
     const id = rec.video_id;
     if (!isInFeed(id) || activeAnalyses.has(id) || analysisQueue.has(id) || rec.analysis || !rec.transcript || !analyzerEnabled()) return false;
+    if (adaptive() && analysisQueue.size >= 128) {
+      if (!current(id) && !manual.has(id)) return false;
+      const speculative = [...analysisQueue].reverse().find(queued => !current(queued) && !manual.has(queued));
+      if (!speculative) return false;
+      analysisQueue.delete(speculative);
+    }
+    rt(id).analysisQueuedAt = clock.now();
     analysisQueue.add(id);
     changed(rec);
     scheduleAnalysis();
@@ -146,11 +211,16 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       const ranked = orderVideos(store.all()).filter(rec => isInFeed(rec.video_id))
         .map(rec => ({ rec, rank: feedRank(rec.video_id) }))
         .sort((a, b) => a.rank - b.rank);
+      if (adaptive()) ranked.sort((a, b) => Number(current(b.rec.video_id)) - Number(current(a.rec.video_id)));
       for (const { rec } of ranked) {
         if (!hasAnalysisCapacity()) return;
         const id = rec.video_id;
         // Wait for higher-ranked caption jobs to resolve before choosing a video.
-        if (!rec.transcript && runtime.get(id)?.running) return;
+        if (adaptive()) {
+          if (!shouldPay(id)) continue;
+          if (!current(id) && !manual.has(id) &&
+              (analysisLimit() <= 1 || activeAnalyses.size >= analysisLimit() - 1)) continue;
+        } else if (!rec.transcript && runtime.get(id)?.running) return;
         if (!analysisQueue.delete(id)) continue;
         track(runAnalysis(rec));
       }
@@ -161,12 +231,20 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     const id = rec.video_id;
     const mine = epoch;
     activeAnalyses.set(id, false);
+    const controller = adaptive() ? new AbortController() : null;
+    if (controller) {
+      controller.activeVisit = current(id);
+      paid.set(id, controller);
+    }
+    manual.delete(id);
     const t = tOf(id);
     try {
       mark(rec, 'analyze_sent', t());
+      if (controller) rec.timings.analysis_queue_ms = round1(clock.now() - (rt(id).analysisQueuedAt ?? clock.now()));
       changed(rec);
       const started = clock.now();
       const result = await analyzer.analyze(rec, {
+        visitSignal: controller?.signal,
         onClaimsExtracted() {
           if (mine !== epoch) return;
           activeAnalyses.set(id, true);
@@ -176,10 +254,19 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       if (mine !== epoch) return; // the feed was reset while this call was in flight
       rec.timings.analyze_round_trip_ms = round1(clock.now() - started);
       mark(rec, 'analyze_received', t());
+      if (result.error?.category === 'rate_limit' ||
+          result.pipeline_stages?.some(stage => stage.error_category === 'rate_limit')) {
+        quotaUntil = Date.now() + Math.max(60_000, result.error?.retry_after_ms ?? 0);
+      }
+      if (controller?.signal.aborted) {
+        clearAnalysis(rec);
+        return;
+      }
       rec.analysis = result;
+      if (result.extraction?.visual_context?.needs_visual_context) onVisual?.(rec, result.extraction.visual_context, controller?.signal);
       mark(rec, 'result_ready', t());
     } catch (error) {
-      if (mine !== epoch) return;
+      if (mine !== epoch || controller?.signal.aborted) return;
       log('analysis_error', id, error);
       rec.analysis = {
         status: 'failed', claims: [],
@@ -188,6 +275,11 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     } finally {
       if (mine === epoch) {
         activeAnalyses.delete(id);
+        paid.delete(id);
+        if (controller?.signal.aborted && !rec.analysis) {
+          clearAnalysis(rec);
+          startAnalysis(rec);
+        }
         if (store.get(id) === rec) changed(rec);
         scheduleAnalysis();
       }
@@ -196,7 +288,11 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
 
   function analyzeSaved(id) {
     const record = store.get(id);
-    return record ? startAnalysis(record) : false;
+    if (!record) return false;
+    if (adaptive() && record.transcript && !record.analysis) manual.add(id);
+    const queued = startAnalysis(record);
+    scheduleAnalysis();
+    return queued;
   }
 
   function clearAnalysis(rec) {
@@ -216,7 +312,7 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
         store.create(rec);
         store.putUrls(rec.video_id, item.track_urls);
         created++;
-        startVideo(rec);
+        if (!adaptive()) startVideo(rec);
         continue;
       }
       const p = item.provenance;
@@ -241,10 +337,10 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
         store.putUrls(existing.video_id, item.track_urls);
         addRunMarker(existing, 'urls_refreshed');
         existing.artifacts = {};
-        startVideo(existing);
+        if (!adaptive() || current(existing.video_id)) startVideo(existing);
       } else {
         store.touch(existing.video_id);
-        if (existing.transcript && existing.analysis?.status === 'failed'
+        if (!adaptive() && existing.transcript && existing.analysis?.status === 'failed'
             && existing.analysis.error?.retryable && !r.running && r.reruns < 1
             && !activeAnalyses.has(existing.video_id) && !analysisQueue.has(existing.video_id)) {
           r.reruns++;
@@ -254,16 +350,18 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
         if (existing.transcript && !existing.analysis) startAnalysis(existing);
       }
     }
+    dispatchLocal();
     return { created, merged };
   }
 
   function resume() {
     for (const rec of store.all()) {
+      if (runtime.get(rec.video_id)?.running || activeAnalyses.has(rec.video_id)) continue;
       if (!['discovered', 'extracting', 'analysis_queued', 'analyzing'].includes(rec.status)) continue;
       addRunMarker(rec, 'worker_restart');
       if (!rec.transcript) {
         rec.artifacts = {};
-        startVideo(rec);
+        if (!adaptive()) startVideo(rec);
       } else if (!rec.analysis) {
         clearAnalysis(rec);
         if (analyzerEnabled()) startAnalysis(rec);
@@ -278,12 +376,15 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     if (!(rec.analysis && rec.analysis.status === 'failed')) return false;
     addRunMarker(rec, 'analysis_retried');
     clearAnalysis(rec);
-    startAnalysis(rec);
+    analyzeSaved(id);
     return true;
   }
 
   return {
     ingest,
+    visit,
+    signalFor: id => paid.get(id)?.signal,
+    endVisit: tab => visit(tab, null),
     resume,
     analyzeSaved,
     retryAnalysis,
@@ -308,6 +409,12 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     // wire cannot be cancelled, but their results are discarded and they stop holding analysis slots.
     reset() {
       epoch++;
+      for (const controller of local.values()) controller.abort();
+      for (const controller of paid.values()) controller.abort();
+      local.clear();
+      paid.clear();
+      manual.clear();
+      visits.clear();
       analysisQueue.clear();
       activeAnalyses.clear();
       runtime.clear();

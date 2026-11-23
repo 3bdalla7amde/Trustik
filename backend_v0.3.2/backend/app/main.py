@@ -17,6 +17,7 @@ from .models import VERSION, PREVIOUS, LEGACY, AnalyzeRequest, validation_issues
 from .providers import MockGemini, SerperSearch
 from .service import Analyzer
 from .jobs import AnalysisJobs
+from .media import install_media
 from .telemetry import ProviderTelemetry
 from .event_log import EventLog, valid_session_id
 from .factcheck import GoogleFactCheck
@@ -82,7 +83,7 @@ def create_app(config: Settings | None = None, *, transport: httpx.AsyncBaseTran
     app=FastAPI(title='TikTrust backend',version='0.1.1',lifespan=lifespan)
     app.add_middleware(CORSMiddleware,allow_origins=list(settings.allowed_origins),
         allow_credentials=False,allow_methods=['GET','POST','OPTIONS'],
-        allow_headers=['Content-Type','X-Mock-Scenario','X-Mock-Delay-Ms','Authorization','X-TikTrust-Async','X-TikTrust-Session'])
+        allow_headers=['Content-Type','X-Mock-Scenario','X-Mock-Delay-Ms','Authorization','X-TikTrust-Async','X-TikTrust-Session','X-TikTrust-Visual'])
     jobs = AnalysisJobs(settings)
     model_stages = ({
         'extraction': ModelStage('extraction', settings.extraction_limits),
@@ -207,19 +208,21 @@ def create_app(config: Settings | None = None, *, transport: httpx.AsyncBaseTran
         }
         request.state.correlation = correlation
 
-        session_id = active_session.get()
+        session_id = valid_session_id(request.headers.get('X-TikTrust-Session'))
 
         def trace(event, **fields):
             event_log(event, session_id=session_id, **correlation, **fields)
 
-        async def operation(on_claims_extracted):
+        visual_context = request.headers.get('X-TikTrust-Visual') == '1'
+
+        async def operation(on_claims_extracted, interested):
             telemetry = ProviderTelemetry(trace)
             _telemetry.set(telemetry)
             if settings.mode=='mock':
                 scenario=x_mock_scenario if x_mock_scenario in MOCK_SCENARIOS else 'supported'
                 mock = MockGemini(scenario, delay)
                 result = await Analyzer(settings,mock,mock,mock=True, event_log=trace).analyze(
-                    parsed, on_claims_extracted=on_claims_extracted)
+                    parsed, on_claims_extracted=on_claims_extracted, interested=interested, visual_context=visual_context)
             else:
                 client = http_client()
                 route = transcript_route(parsed.transcript.text, parsed.transcript.language)
@@ -231,11 +234,13 @@ def create_app(config: Settings | None = None, *, transport: httpx.AsyncBaseTran
                 result = await Analyzer(settings, reasoner, SerperSearch(settings, client), factcheck=factcheck,
                                         language_route=route, event_log=trace, checker=checker,
                                         model_stages=model_stages, page_retriever=pages).analyze(
-                                            parsed, on_claims_extracted=on_claims_extracted)
+                                            parsed, on_claims_extracted=on_claims_extracted, interested=interested, visual_context=visual_context)
             result.telemetry = {'calls': telemetry.calls}
             return result
 
-        handle, task = jobs.submit(parsed, (x_mock_scenario, delay), operation, trace=trace, session_id=session_id)
+        handle, task = jobs.submit(
+            parsed, (x_mock_scenario, delay, 'visual-1') if visual_context else (x_mock_scenario, delay),
+            operation, trace=trace, session_id=session_id, cooperative=True)
         request.state.correlation = {**correlation, "job_id": handle}
         # Remember correlation data only for outstanding polling handles.
         for old in list(job_requests):
@@ -261,6 +266,21 @@ def create_app(config: Settings | None = None, *, transport: httpx.AsyncBaseTran
             return fail(payload,code='internal',detail='Analysis storage or execution failed',
                         http_status=500,started=started,retryable=True)
 
+    @app.post('/v1/jobs/{job_id}/skip')
+    async def skip(job_id: str, request: Request):
+        if settings.bearer_token and not compare_digest(request.headers.get('authorization', ''), 'Bearer ' + settings.bearer_token):
+            return JSONResponse(status_code=401, content={'status': 'unauthorized'})
+        entry = jobs.handles.get(job_id)
+        parsed = job_requests.get(job_id)
+        session = valid_session_id(request.headers.get('X-TikTrust-Session'))
+        if (not entry or not parsed or not session or entry[2][1] != session
+                or time.monotonic() - entry[1] >= 600
+                or request.query_params.get('video_id') != parsed.video_id
+                or request.query_params.get('request_id') != parsed.request_id):
+            return JSONResponse(status_code=404, content={'status': 'unavailable'})
+        jobs.skip(job_id)
+        return {'job_id': job_id, 'status': 'skipped'}
+
     @app.get('/v1/jobs/{job_id}')
     async def poll(job_id:str, request:Request):
         started = time.perf_counter()
@@ -271,6 +291,8 @@ def create_app(config: Settings | None = None, *, transport: httpx.AsyncBaseTran
         if entry is None or parsed is None or time.monotonic() - entry[1] >= 600:
             return fail(None,code='invalid_request',detail='Analysis job expired or unavailable',http_status=404,started=started,retryable=True)
         request.state.correlation = {"video_id": parsed.video_id, "request_id": parsed.request_id, "job_id": job_id}
+        if job_id in jobs.skipped:
+            return JSONResponse(status_code=410, content={'job_id': job_id, 'status': 'skipped'})
         task = entry[0]
         if not task.done():
             return JSONResponse(status_code=202,content={'job_id':job_id,**jobs.poll_status(job_id, parsed.options.deadline_ms)})
@@ -281,6 +303,7 @@ def create_app(config: Settings | None = None, *, transport: httpx.AsyncBaseTran
         except Exception:
             return fail(parsed.model_dump(),code='internal',detail='Analysis storage or execution failed',
                         http_status=500,started=started,retryable=True)
+    install_media(app)
     return app
 
 app=create_app()

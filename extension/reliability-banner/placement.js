@@ -74,8 +74,10 @@
     const analysis = record?.analysis;
     if (analysis && analysis.video_id !== videoId) return null;
     if (record.status === 'no_checkable_claims' || analysis?.status === 'no_checkable_claims') return null;
+    const strictBadges = record.v04 === true;
+    if (strictBadges && analysis?.status !== 'completed') return null;
     const copy = globalThis.TikTrustAssessmentCopy;
-    const neutral = text => ({ color: 'neutral', text });
+    const neutral = text => strictBadges ? null : ({ color: 'neutral', text });
     if (!analysis) {
       if (record.analysis_progress?.phase === 'retry_wait') return neutral('Waiting to retry analysis');
       if (record.analysis_progress?.phase === 'retrying') return neutral('Retrying analysis');
@@ -96,7 +98,9 @@
     const materialIds = assessment?.material_claim_ids ?? [];
     if (!trace || !materialIds.length || !analysis.claims?.length) return inconclusive();
     const claimsById = new Map(analysis.claims.map(claim => [claim.claim_id, claim]));
-    const trusted = assessment.label === 'trusted' && analysis.status === 'completed' &&
+    const missingVisual = record.visual_coverage?.material_missing ||
+      analysis.extraction?.visual_context?.needs_visual_context;
+    const trusted = !missingVisual && assessment.label === 'trusted' && analysis.status === 'completed' &&
       trace.trusted_eligible === true && assessment.main_message_assessed === true &&
       materialIds.every(id => claimsById.get(id)?.assessment?.label === 'supported');
     const warning = assessment.label === 'misinformation' && ['completed', 'partial'].includes(analysis.status) &&
@@ -117,7 +121,7 @@
       })),
       limitations: assessment.limitations ?? [],
       color: assessment.label === 'trusted' ? 'green' : 'red',
-      text: copy.finding(assessment.label),
+      text: strictBadges ? (trusted ? 'Trusted' : 'Misinformation detected') : copy.finding(assessment.label),
       explanation: assessment.rationale ?? assessment.reason ?? '',
     };
   }

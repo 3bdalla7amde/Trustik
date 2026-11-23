@@ -73,5 +73,5 @@ test('worker gates observations, keeps bounded snapshots, and isolates replaceme
   assert.equal((await visit(66)).ok, false);
   assert.equal((await call('LIST_VIDEOS')).session.shadow_visits, undefined);
   await call('SET_SETTINGS', { patch: { schedulerShadowMode: false } });
-  assert.equal((await visit(1, null, 'replacement')).ok, false);
+  assert.equal((await visit(1, null, 'replacement')).ok, true);
 });

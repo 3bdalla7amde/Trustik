@@ -38,7 +38,7 @@ const MULTIMODAL_PLAN = {
   stages: [...DEFAULT_PLAN.stages.filter(s => s.id !== 's_heavy'), {
     id: 's_heavy', capability: 'transcript', after: ['s_captions'], run_if: 'transcript_unresolved',
     mode: 'sequential_fallback', providers: [
-      { id: 'local_asr', timeout_ms: 20000 }, { id: 'local_ocr', timeout_ms: 15000 },
+      { id: 'local_asr', timeout_ms: 125000 }, { id: 'local_ocr', timeout_ms: 125000 },
     ],
   }],
 };
@@ -121,10 +121,15 @@ async function runProvider(ctx, stage, p, parentSignal) {
     const val = ctx.video.signals[p.requires_signal];
     return skipProvider(ctx, p, val == null ? `signal_unknown:${p.requires_signal}` : `signal_false:${p.requires_signal}`), { outcome: 'skipped' };
   }
+  if (parentSignal?.aborted) return skipProvider(ctx, p, 'visit_ended'), { outcome: 'skipped' };
   const art = artifactFor(ctx, p);
   const release = await ctx.limiter.acquire(`ext:${p.id}`, ext.maxConcurrent ?? Infinity);
+  if (parentSignal?.aborted) {
+    release();
+    return skipProvider(ctx, p, 'visit_ended'), { outcome: 'skipped' };
+  }
   const ac = new AbortController();
-  if (parentSignal) parentSignal.addEventListener('abort', () => ac.abort(), { once: true });
+  const signal = parentSignal ? AbortSignal.any([ac.signal, parentSignal]) : ac.signal;
   const started = ctx.t();
   art.status = 'running';
   ctx.hooks.update();
@@ -134,7 +139,7 @@ async function runProvider(ctx, stage, p, parentSignal) {
   let res;
   try {
     const runP = Promise.resolve().then(() =>
-      ext.run(ctx.video, { signal: ac.signal, clock: ctx.clock, getUrls: () => ctx.store.getUrls(ctx.video.video_id), getSettings: ctx.getSettings })
+      ext.run(ctx.video, { signal, clock: ctx.clock, getUrls: () => ctx.store.getUrls(ctx.video.video_id), getSettings: ctx.getSettings })
     );
     runP.catch(() => {}); // a late rejection after a timeout must not become unhandled
     const racers = [
@@ -174,6 +179,10 @@ async function runProvider(ctx, stage, p, parentSignal) {
 
 async function execStage(ctx, stage) {
   const { video } = ctx;
+  if (stage.providers.some(provider => provider.id === 'local_asr') && ctx.allowMedia?.() === false) {
+    for (const p of stage.providers) skipProvider(ctx, p, 'outside_active_visit');
+    return;
+  }
   if (stage.run_if === 'transcript_unresolved' && video.transcript) {
     for (const p of stage.providers) skipProvider(ctx, p, 'transcript_resolved');
     return;
@@ -182,15 +191,15 @@ async function execStage(ctx, stage) {
     let won = false;
     for (const p of stage.providers) {
       if (won) { skipProvider(ctx, p, 'earlier_provider_succeeded'); continue; }
-      const r = await runProvider(ctx, stage, p, null);
+      const r = await runProvider(ctx, stage, p, ctx.signal);
       if (r.outcome === 'ok') won = true;
     }
   } else if (stage.mode === 'parallel_all') {
-    await Promise.all(stage.providers.map((p) => runProvider(ctx, stage, p, null)));
+    await Promise.all(stage.providers.map((p) => runProvider(ctx, stage, p, ctx.signal)));
   } else {
     const ac = new AbortController();
     await Promise.all(stage.providers.map(async (p) => {
-      const r = await runProvider(ctx, stage, p, ac.signal);
+      const r = await runProvider(ctx, stage, p, ctx.signal ? AbortSignal.any([ctx.signal, ac.signal]) : ac.signal);
       if (r.outcome === 'ok') ac.abort();
     }));
   }

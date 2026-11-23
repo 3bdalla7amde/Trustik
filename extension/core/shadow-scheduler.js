@@ -21,19 +21,28 @@ export function shadowVisit(previous, records, arrival, settings, busy) {
   const extraction = records.map(record => record.timings?.attempts?.find(attempt =>
     attempt.extractor_id === 'native_captions' && attempt.outcome === 'ok')?.duration_ms).filter(positive);
   const typicalDwell = quantile(recent, 0.5);
-  const firstDwell = typicalDwell && positive(video_duration_ms) ? Math.min(typicalDwell, video_duration_ms) : typicalDwell;
+  const live = settings.schedulerShadowMode === false;
+  const expectedDwell = typicalDwell ?? (live ? 4500 : null);
+  const firstDwell = expectedDwell && positive(video_duration_ms) ? Math.min(expectedDwell, video_duration_ms) : expectedDwell;
   const queued = records.filter(record => record.status === 'analysis_queued').length;
   const geminiMs = quantile(service, 0.9);
   const localMs = quantile(extraction, 0.9);
-  const horizon = geminiMs === null ? null : geminiMs * (1 + (busy + queued) / settings.analysisConcurrency);
+  const horizon = geminiMs === null && !live ? null :
+    Math.min(90000, (geminiMs ?? 18000) * (1 + Math.min(2, (busy + queued) / settings.analysisConcurrency)));
+  const uncertainty = quantile(recent, 0.9) ?? 8000;
+  let liveEta = firstDwell ?? 0;
   const local = [], paid = [];
   if (video_id !== null) {
     for (const [distance, record] of records.slice(index).entries()) {
-      const eta = distance === 0 ? 0 : firstDwell === null ? null : firstDwell + (distance - 1) * typicalDwell;
-      if (distance && (eta === null || horizon === null || eta > horizon + (localMs ?? 0))) break;
+      const candidateEta = distance === 0 ? 0 : liveEta;
+      const length = record.metadata?.video_duration_ms;
+      if (distance) liveEta += positive(length) ? Math.max(500, Math.min(uncertainty, expectedDwell, length)) : expectedDwell;
+      const eta = live ? candidateEta : distance === 0 ? 0 : firstDwell === null ? null : firstDwell + (distance - 1) * typicalDwell;
+      if (distance && (eta === null || horizon === null || eta > horizon + (localMs ?? 0) ||
+          (live && distance > Math.ceil(Math.min(Math.max(uncertainty, expectedDwell), 18000) / 2000)))) break;
       if (record.status === 'discovered' && local.length < settings.videoConcurrency) local.push(record.video_id);
-      if (record.status === 'analysis_queued' && paid.length < Math.max(0, settings.analysisConcurrency - busy) &&
-          (!distance || (settings.enableSpeculativeGemini && eta <= horizon))) paid.push(record.video_id);
+      if ((record.status === 'analysis_queued' || (live && record.status === 'discovered')) && paid.length < Math.max(0, settings.analysisConcurrency - busy) &&
+          (!distance || (settings.enableSpeculativeGemini && eta <= horizon && (!live || (recent.length >= 3 && typicalDwell >= 2500))))) paid.push(record.video_id);
     }
   }
   return { video_id, timestamp_ms, visit_generation: (previous?.visit_generation ?? 0) + 1,

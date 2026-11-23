@@ -329,3 +329,19 @@ test('idle(timeout) gives up instead of waiting for a slow job', async () => {
   stack.pipeline.ingest([only]);
   assert.equal(await stack.pipeline.idle(30), false);
 });
+
+test('live scheduling defers paid lookahead and analyzes the current visit first', async () => {
+  const s = await makeStack();
+  await s.settings.set({ backendUrl: 'http://127.0.0.1:8000', enableAdaptiveScheduler: true,
+    schedulerShadowMode: false, videoConcurrency: 2 });
+  const items = batch(2);
+  s.pipeline.ingest(items);
+  assert.equal(s.pipeline.getVideo(items[0].video_id).status, 'discovered');
+  s.pipeline.visit(1, { video_id: items[1].video_id, shadow_extraction_ids: [items[0].video_id] });
+  await s.pipeline.idle();
+  assert.equal(s.pipeline.getVideo(items[1].video_id).analysis.video_id, items[1].video_id);
+  assert.equal(s.pipeline.getVideo(items[0].video_id).analysis, null);
+  s.pipeline.visit(1, { video_id: items[0].video_id });
+  await s.pipeline.idle();
+  assert.equal(s.pipeline.getVideo(items[0].video_id).analysis.video_id, items[0].video_id);
+});

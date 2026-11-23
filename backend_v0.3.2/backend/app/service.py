@@ -98,7 +98,7 @@ class Analyzer:
         self.factcheck=factcheck
         self.event_log=event_log
 
-    async def analyze(self,req:AnalyzeRequest, *, on_claims_extracted=None)->AnalyzeResponse:
+    async def analyze(self,req:AnalyzeRequest, *, on_claims_extracted=None, interested=lambda: True, visual_context=False)->AnalyzeResponse:
         t0=time.perf_counter(); deadline=t0+req.options.deadline_ms/1000
         analysis_id=new_id('analysis');timings=ServerTimings(total_ms=0)
         stages:list[Attempt]=[]; claims:list[Claim]=[]
@@ -130,6 +130,11 @@ class Analyzer:
             return attempt.attempt_id
 
         async def call_model(role, stage, reasoner, operation, timeout):
+            async def guarded_operation():
+                if not interested():
+                    raise ProviderFailure('visit_skipped')
+                return await operation()
+
             budget = self.model_stages.get(role)
             def on_attempt(started, number):
                 model_attempts[stage] = (started, number)
@@ -144,34 +149,37 @@ class Analyzer:
 
             if budget is None:
                 if role != 'checking' or reasoner.provider_id != 'gemini':
-                    return await asyncio.wait_for(operation(), timeout)
+                    return await asyncio.wait_for(guarded_operation(), timeout)
 
                 async def check_with_retry():
                     on_attempt(time.perf_counter(), 1)
                     try:
-                        return await operation()
+                        return await guarded_operation()
                     except ProviderFailure as error:
                         if error.code != 'gemini_invalid_interpretation':
                             raise
                         on_retry(error)
                     on_attempt(time.perf_counter(), 2)
-                    return await operation()
+                    return await guarded_operation()
 
                 return await asyncio.wait_for(check_with_retry(), timeout)
 
             return await asyncio.wait_for(budget.call(
-                reasoner, operation, deadline=time.perf_counter() + timeout, on_attempt=on_attempt, on_retry=on_retry,
+                reasoner, guarded_operation, deadline=time.perf_counter() + timeout, on_attempt=on_attempt, on_retry=on_retry,
             ), timeout)
 
         def finish(status,error=None,assessment=None):
             timings.total_ms=elapsed(t0)
+            if extraction and extraction.visual_context and extraction.visual_context.needs_visual_context:
+                notes.append('Material visual context has not been assessed.')
             return AnalyzeResponse(contract_version=VERSION,request_id=req.request_id,video_id=req.video_id,
                 status=status,claims=claims,server_timings=timings,analysis_id=analysis_id,
                 pipeline_stages=stages,error=error,uncertainty_notes=notes,
                 extraction=extraction,centrality_conflict=centrality_conflict,
                 video_assessment=assessment or assess_video(
                     claims, status, transcript_complete=req.transcript.completeness == 'complete',
-                    limited=limited, mock=self.mock, extraction=extraction, context=context_evaluation,
+                    limited=limited or bool(extraction and extraction.visual_context and
+                                            extraction.visual_context.needs_visual_context), mock=self.mock, extraction=extraction, context=context_evaluation,
                     rule_version=self.rule_version,
                 ),
                 mock=self.mock,models={'claim_extractor':self.provider.model_id,
@@ -183,6 +191,9 @@ class Analyzer:
                      **({'checking_mode': 'passage', 'extraction_provider': self.provider.provider_id,
                          'checking_provider': self.checker.provider_id} if self.passage_review else {})})
 
+        if not interested():
+            return finish('partial')
+
         extraction_stage = f'{self.provider.provider_id.removesuffix("_mock")}_claim_extraction'
         extraction_model = self.provider.model_id if self.passage_review else None
         t=time.perf_counter()
@@ -192,6 +203,7 @@ class Analyzer:
                 lambda: self.provider.extract_video(
                     req.transcript.text, req.transcript.language, req.context.description if req.context else '',
                     req.options.max_claims, completeness=req.transcript.completeness,
+                    **({'visual_context': True} if visual_context else {}),
                 ),
                 min(self.settings.provider_timeout, max(0.001, deadline - time.perf_counter())),
             )
@@ -218,18 +230,21 @@ class Analyzer:
             timings.claim_extraction_ms=elapsed(t)
             record(extraction_stage,t,'failed',code='internal',category='internal',model=extraction_model)
             return finish('failed',ErrorInfo(code='internal',category='internal',message='Claim extraction failed unexpectedly',retryable=False))
+        if on_claims_extracted:
+            on_claims_extracted(extraction.visual_context) if visual_context else on_claims_extracted()
         if not extracted:
             notes.append('No checkable claims were detected in the transcript.')
             return finish('no_checkable_claims')
 
-        if on_claims_extracted:
-            on_claims_extracted()
         limited=len(extracted)>=req.options.max_claims
         for item in extracted:
             claims.append(Claim(claim_id=item.claim_id,text=item.text,
                  source_quote=item.source_quote,span=item.span,
                  domain=item.domain,importance=item.importance,asserted_evidence=list(item.asserted_evidence),
                  fact_check=FactCheck(state='not_attempted',reviews=[])))
+        if not interested():
+            notes.append('Analysis skipped after claim extraction.')
+            return finish('partial')
         if limited: notes.append('max_claims reached: there may be additional assertions.')
         if extraction.rejected_claims:
             notes.append('Some extraction candidates were rejected because their text or transcript anchor was invalid.')
@@ -241,6 +256,8 @@ class Analyzer:
         retrieved_at = {}
 
         async def run_stage(stage, provider, operation, durations, result_count, *, reasoner=None):
+            if not interested():
+                return None, None, 'skipped'
             nonlocal had_error
             started = time.perf_counter()
             remaining = deadline - started
@@ -371,6 +388,8 @@ class Analyzer:
                 lookups.append({'claim_id': cl.claim_id, 'duration_ms': elapsed(started)})
 
         await asyncio.gather(*(run_one(i, item) for i, item in enumerate(extracted)))
+        if not interested():
+            return finish('partial')
         if self.page_retriever:
             started = time.perf_counter()
             stage_end = started + min(MAX_CRAWL_STAGE_SECONDS, self.settings.crawl.stage_budget_seconds)
@@ -547,7 +566,8 @@ class Analyzer:
         t = time.perf_counter()
         assessment = assess_video(
             claims, 'partial' if had_error else 'completed', transcript_complete=req.transcript.completeness == 'complete',
-            limited=limited, mock=self.mock, extraction=extraction, context=context_evaluation,
+            limited=limited or bool(extraction and extraction.visual_context and
+                                            extraction.visual_context.needs_visual_context), mock=self.mock, extraction=extraction, context=context_evaluation,
             reasons=reasons, evidence_checked_at=checked_at,
             rule_version=self.rule_version,
         )

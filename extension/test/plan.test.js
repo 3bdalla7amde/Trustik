@@ -108,10 +108,10 @@ test('multimodal plan falls back to ordered carousel OCR without fetching duplic
   assert.deepEqual(transcripts, ['ocr']);
   assert.deepEqual(video.transcript, { text: 'أول\nثاني', language: 'und', source: 'ocr', completeness: 'truncated' });
   assert.deepEqual(payload.pages, [
-    { index: 0, status: 'ok' },
+    { index: 0, status: 'ok', text: 'أول' },
     { index: 1, status: 'duplicate', first_index: 0 },
     { index: 2, status: 'unavailable' },
-    { index: 3, status: 'ok' },
+    { index: 3, status: 'ok', text: 'ثاني' },
   ]);
 });
 

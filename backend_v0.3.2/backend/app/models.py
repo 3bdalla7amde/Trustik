@@ -101,6 +101,22 @@ class ClaimDraft(Strict):
     time_reference: Annotated[NonBlank, Field(max_length=300)] | None
 
 
+class VisualSignal(Strict):
+    needs_visual_context: bool
+    visual_reason: Literal['references_graph', 'references_on_screen_text',
+                           'caption_insufficient', 'visual_claim_possible'] | None
+    visual_targets: list[Literal['keyframes', 'ocr_slides', 'ocr_frames']] = Field(max_length=3)
+    claim_extraction_version: Literal['visual-1'] = 'visual-1'
+
+    @model_validator(mode='after')
+    def validate_targets(self):
+        if (self.needs_visual_context != bool(self.visual_reason) or
+                self.needs_visual_context != bool(self.visual_targets) or
+                len(set(self.visual_targets)) != len(self.visual_targets)):
+            raise ValueError('Visual context signal is inconsistent')
+        return self
+
+
 class ExtractionDraft(Strict):
     model_config = ConfigDict(strict=True)
 
@@ -108,6 +124,7 @@ class ExtractionDraft(Strict):
     content_type: ContentType
     domains: list[Annotated[NonBlank, Field(max_length=60)]]
     claims: list[ClaimDraft]
+    visual_context: VisualSignal | None = None
 
 
 class ExtractedClaim(ClaimDraft):
@@ -437,7 +454,7 @@ class AnalyzeResponse(Strict):
         if version == VERSION:
             if self.extraction is not None:
                 # A null reference is an explicit absence of time information.
-                response["extraction"] = self.extraction.model_dump()
+                response["extraction"] = self.extraction.model_dump(exclude={"visual_context"} if self.extraction.visual_context is None else None)
             # Preserve explicit null for passages without a quotation.
             for claim, encoded in zip(self.claims, response["claims"], strict=True):
                 for evidence, item in zip(claim.evidence, encoded["evidence"], strict=True):

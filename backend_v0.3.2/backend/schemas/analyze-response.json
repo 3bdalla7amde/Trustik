@@ -1444,6 +1444,9 @@
           },
           "title": "Rejected Claims",
           "type": "array"
+        },
+        "visual_context": {
+          "$ref": "#/$defs/VisualRequest"
         }
       },
       "required": [
@@ -2229,6 +2232,83 @@
       ],
       "title": "VideoPolicyTrace",
       "type": "object"
+    },
+    "VisualRequest": {
+      "type": "object",
+      "properties": {
+        "needs_visual_context": {
+          "type": "boolean"
+        },
+        "visual_reason": {
+          "anyOf": [
+            {
+              "enum": [
+                "references_graph",
+                "references_on_screen_text",
+                "caption_insufficient",
+                "visual_claim_possible"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "visual_targets": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "keyframes",
+              "ocr_slides",
+              "ocr_frames"
+            ]
+          }
+        },
+        "claim_extraction_version": {
+          "const": "visual-1"
+        }
+      },
+      "required": [
+        "needs_visual_context",
+        "visual_reason",
+        "visual_targets",
+        "claim_extraction_version"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "needs_visual_context": {
+                "const": false
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "visual_reason": {
+                "type": "null"
+              },
+              "visual_targets": {
+                "maxItems": 0
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "visual_reason": {
+                "type": "string"
+              },
+              "visual_targets": {
+                "minItems": 1,
+                "maxItems": 3
+              }
+            }
+          }
+        }
+      ]
     }
   },
   "additionalProperties": false,
