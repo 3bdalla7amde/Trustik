@@ -45,7 +45,7 @@ for (const extractor of createLocalMediaProviders({ getRefs: id => mediaRefs.get
 const visualQueue = new Map();
 let visualRunning = null;
 let visualTimer;
-function queueVisual(record, context, signal) {
+function queueVisual(record, context, signal, dashboardRow) {
   if (!settings.get().enableVisualEnrichment || visualQueue.size >= 8 ||
       record.visual_coverage || signal?.aborted) return;
   const visit = pipeline.visitFor(record.video_id) ?? record.analysis_visit;
@@ -53,7 +53,8 @@ function queueVisual(record, context, signal) {
   const coverage = { status: 'queued', context, material_missing: true, ...(visit ? { visit } : {}) };
   record.visual_coverage = coverage;
   const controller = new AbortController();
-  visualQueue.set(record.video_id, { record, coverage, signal, controller, visit });
+  visualQueue.set(record.video_id, { record, coverage, signal, controller, visit, dashboardRow });
+  if (dashboardRow) dashboard.emit(dashboardRow, 'ocr', 'queued');
   visualTimer ??= setTimeout(runVisual, 500);
 }
 
@@ -65,14 +66,20 @@ async function runVisual() {
     visualTimer = setTimeout(runVisual, 500);
     return;
   }
-  const [id, { record, coverage, signal, controller, visit }] = visualQueue.entries().next().value;
+  const [id, { record, coverage, signal, controller, visit, dashboardRow }] = visualQueue.entries().next().value;
   visualQueue.delete(id);
   visualRunning = { id, controller, visit };
   const deadline = AbortSignal.timeout(125000);
   const combined = AbortSignal.any([deadline, controller.signal, ...(signal ? [signal] : [])]);
+  let ocrRunning = false;
   try {
     combined.throwIfAborted();
+    if (dashboardRow) dashboard.emit(dashboardRow, 'ocr', 'running');
+    ocrRunning = true;
     const result = await registry.get('local_ocr').run(record, { signal: combined, optionalVisual: true });
+    if (dashboardRow) dashboard.emit(dashboardRow, 'ocr',
+      result.outcome === 'ok' ? 'done' : result.outcome === 'none' ? 'na' : 'failed');
+    ocrRunning = false;
     if (result.outcome !== 'ok') {
       coverage.status = 'unavailable';
       return;
@@ -91,13 +98,21 @@ async function runVisual() {
           (visit && !pipeline.canUpdate(visit))) return;
       // Keep the sampled text's claims and evidence separate from the primary video verdict.
       const visual = { ...record, transcript: { text, language, completeness, source: 'ocr' } };
+      const observe = dashboardRow && settings.get().enableDashboardEvents;
+      if (observe) {
+        dashboard.emit(dashboardRow, 'extract', 'queued');
+        dashboard.observe(dashboardRow);
+      }
       coverage.analysis = await analyzer.analyze(visual, {
+        onDashboardStage: observe ? (stage, state) => dashboard.serverStage(dashboardRow, stage, state) : undefined,
         visit, visitSignal: combined, retryTransport: false, canPublishProgress: () => false,
       });
     }
     coverage.status = 'text_extracted';
   } catch {
     coverage.status = (signal?.aborted || controller.signal.aborted) ? 'skipped' : 'unavailable';
+    if (dashboardRow && ocrRunning) dashboard.emit(dashboardRow, 'ocr',
+      coverage.status === 'skipped' ? 'skipped' : 'failed');
   } finally {
     visualRunning = null;
     if (store.get(id) === record) {

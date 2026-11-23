@@ -340,7 +340,9 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
         });
       }
       if (controller) rec.analysis_visit = controller.visit;
-      if (result.extraction?.visual_context?.needs_visual_context) onVisual?.(rec, result.extraction.visual_context, controller?.signal);
+      if (result.extraction?.visual_context?.needs_visual_context) {
+        onVisual?.(rec, result.extraction.visual_context, controller?.signal, dashboardRow);
+      }
       mark(rec, 'result_ready', t());
     } catch (error) {
       if (mine !== epoch || controller?.signal.aborted) return;
