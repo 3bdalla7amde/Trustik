@@ -11,7 +11,7 @@ from fastapi.responses import StreamingResponse
 MAX_BYTES = 16 * 1024 * 1024
 
 
-async def media_result(mode, source, slot):
+async def media_result(mode, source):
     try:
         async with asyncio.timeout(115):
             process = await asyncio.create_subprocess_exec(
@@ -37,9 +37,23 @@ async def media_result(mode, source, slot):
                     await output
     except (TimeoutError, OSError):
         pass
-    finally:
-        slot.release()
     yield b'{"status":"unavailable"}'
+
+
+class MediaResponse(StreamingResponse):
+    def __init__(self, mode, source, slot):
+        self.slot = slot
+        super().__init__(media_result(mode, source), media_type='application/json',
+                         headers={'Cache-Control': 'no-store'})
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                await self.body_iterator.aclose()
+            finally:
+                self.slot.release()
 
 
 def install_media(app):
@@ -58,13 +72,14 @@ def install_media(app):
                 or request.url.hostname not in ('127.0.0.1', 'localhost', '::1')
                 or not compare_digest(request.headers.get('authorization', ''), 'Bearer ' + token)):
             raise HTTPException(403, 'Media extraction unavailable')
-        if mode not in ('asr', 'slide', 'frames') or request.headers.get('content-type') != 'application/octet-stream':
+        if mode not in ('asr', 'slide', 'frames', 'visual-slide') or request.headers.get('content-type') != 'application/octet-stream':
             raise HTTPException(415, 'Unsupported media request')
-        slots = optional_slot if mode == 'frames' else primary_slot
+        slots = optional_slot if mode in ('frames', 'visual-slide') else primary_slot
+        worker_mode = 'slide' if mode == 'visual-slide' else mode
         if slots.locked():
             raise HTTPException(429, 'Local extraction busy')
         await slots.acquire()
-        limit = 3 * 1024 * 1024 if mode == 'slide' else MAX_BYTES
+        limit = 3 * 1024 * 1024 if worker_mode == 'slide' else MAX_BYTES
         source = bytearray()
         try:
             try:
@@ -80,5 +95,4 @@ def install_media(app):
         except BaseException:
             slots.release()
             raise
-        return StreamingResponse(media_result(mode, source, slots), media_type='application/json',
-                                 headers={'Cache-Control': 'no-store'})
+        return MediaResponse(worker_mode, source, slots)

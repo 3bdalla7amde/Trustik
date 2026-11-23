@@ -204,9 +204,13 @@ test('run_if transcript_unresolved: later stage is skipped once a transcript exi
 test('carousel OCR marks complete only when every slide is readable and text fits', async () => {
   const video_id = '7000000000000000001';
   const refs = createMediaRefs();
+  const modes = [];
   const [, ocr] = createLocalMediaProviders({
     getRefs: refs.get, fetchImpl: async () => new Response('image'),
-    detect: async () => ({ text: 'The council opened on Monday.' }),
+    extractMedia: async mode => {
+      modes.push(mode);
+      return { status: 'ok', text: 'The council opened on Monday.' };
+    },
   });
   const slides = [0, 1].map(index => ({ index, url: 'https://example.tiktokcdn.com/slide-' + index }));
   const ctx = { signal: new AbortController().signal };
@@ -215,6 +219,8 @@ test('carousel OCR marks complete only when every slide is readable and text fit
     refs.remember(video_id, { slideCount: 2, slides: list });
     assert.equal((await ocr.run({ video_id }, ctx)).transcript.completeness, expected);
   }
+  await ocr.run({ video_id }, { ...ctx, optionalVisual: true });
+  assert.deepEqual(modes, ['slide', 'slide', 'slide', 'slide', 'visual-slide']);
 });
 
 test('ASR honors explicit full coverage and caps; sampled frame OCR stays unknown', async () => {

@@ -55,7 +55,7 @@ async function runVisual() {
   const combined = AbortSignal.any([deadline, controller.signal, ...(signal ? [signal] : [])]);
   try {
     combined.throwIfAborted();
-    const result = await registry.get('local_ocr').run(record, { signal: combined });
+    const result = await registry.get('local_ocr').run(record, { signal: combined, optionalVisual: true });
     if (result.outcome !== 'ok') {
       coverage.status = 'unavailable';
       return;

@@ -108,6 +108,7 @@ async def test_local_media_reserves_primary_slot_and_releases_slots(monkeypatch)
                'Content-Type': 'application/octet-stream'}
     entered = {mode: asyncio.Event() for mode in ('asr', 'frames')}
     finish = asyncio.Event()
+    slides_started = []
 
     class Process:
         returncode = None
@@ -127,6 +128,7 @@ async def test_local_media_reserves_primary_slot_and_releases_slots(monkeypatch)
 
     async def spawn(*args, **kwargs):
         if args[-1] == 'slide':
+            slides_started.append(True)
             raise OSError('worker unavailable')
         process = Process()
         process.mode = args[-1]
@@ -146,11 +148,28 @@ async def test_local_media_reserves_primary_slot_and_releases_slots(monkeypatch)
             await asyncio.wait_for(entered['frames'].wait(), 1)
             await asyncio.wait_for(entered['asr'].wait(), 1)
             assert (await post('frames')).status_code == 429
+            assert (await post('visual-slide')).status_code == 429
             assert (await post('slide')).status_code == 429
             primary.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await primary
             assert (await post('slide')).json() == {'status': 'unavailable'}
+            assert (await post('slide')).status_code == 200
+            finish.set()
+            await optional
+            assert (await post('visual-slide')).status_code == 200
+            assert len(slides_started) == 3
+
+            async def broken_connection(scope, receive, send):
+                async def disconnect(_message):
+                    raise RuntimeError('connection closed before body')
+
+                await app({**scope, 'asgi': {'version': '3.0', 'spec_version': '2.4'}}, receive, disconnect)
+
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=broken_connection),
+                                         base_url='http://127.0.0.1:8000') as broken:
+                with pytest.raises(RuntimeError, match='connection closed before body'):
+                    await broken.post('/v1/local-media/slide', headers=headers, content=b'x')
             assert (await post('slide')).status_code == 200
         finally:
             finish.set()

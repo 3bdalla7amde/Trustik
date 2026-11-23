@@ -137,8 +137,8 @@ export function createLocalMediaProviders({ getRefs, transcribe = null,
   detect = typeof globalThis.TextDetector === 'function' && typeof globalThis.createImageBitmap === 'function' ? browserDetect : null,
   fetchImpl = fetch, extractMedia = null }) {
   const readVideo = (refs, signal) => readMediaBytes(refs.videoUrl, signal, 16 * 1024 * 1024, fetchImpl);
-  const localDetect = extractMedia ? async (blob, signal) => {
-    const result = await extractMedia('slide', blob, signal);
+  const localDetect = mode => extractMedia ? async (blob, signal) => {
+    const result = await extractMedia(mode, blob, signal);
     if (result.status !== 'ok') throw new Error('ocr_unavailable');
     return result;
   } : detect;
@@ -169,7 +169,8 @@ export function createLocalMediaProviders({ getRefs, transcribe = null,
       async run(video, ctx) {
         const refs = getRefs(video.video_id);
         if (!refs?.videoUrl || refs.kind === 'photo_carousel') {
-          return readOrderedSlides({ videoId: video.video_id, refs, signal: ctx.signal, detect: localDetect, fetchImpl });
+          return readOrderedSlides({ videoId: video.video_id, refs, signal: ctx.signal,
+            detect: localDetect(ctx.optionalVisual ? 'visual-slide' : 'slide'), fetchImpl });
         }
         if (!extractMedia) return { outcome: 'none', reason: 'ocr_engine_unavailable' };
         try {
