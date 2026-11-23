@@ -38,11 +38,32 @@ const RAW=[
 const SAMPLE=RAW.map(([t,video,stage,state,note])=>({t,video,stage,state,note,...(stage==='feed'?{label:VIDEOS[video][0],kind:VIDEOS[video][1],meta:VIDEOS[video][2]}:{})})).map(e=>e.stage==='badge'&&e.state==='nobadge'?{...e,legacy:'Transcript not assessed'}:e).sort((a,b)=>a.t-b.t);
 
 let strict=true;
-let events=SAMPLE.slice(), mode='replay', now=0, playing=false, speed=1, last=0, liveStart=0;
-let replay=SAMPLE.slice();
+let events=SAMPLE.slice(), mode='replay', now=0, playing=false, speed=1, last=0, liveAnchor=0;
+let replay=SAMPLE.slice(), imported=null;
 const live=[];
-const END=()=>(replay.at(-1)?.t ?? 0)+1.2;
+const END=()=>replay.at(-1)?.t ?? 0;
 const $=id=>document.getElementById(id);
+
+function compactReplay(source) {
+  const lastEvent=new Map(source.map((event,index)=>[event.video,index]));
+  const active=new Set();
+  let previous=source[0]?.t ?? 0, removed=previous;
+  return source.map((event,index)=>{
+    const gap=event.t-previous;
+    if(!active.size && gap>60) removed+=gap-2;
+    if(lastEvent.get(event.video)===index) active.delete(event.video);
+    else active.add(event.video);
+    previous=event.t;
+    return {...event,t:event.t-removed};
+  });
+}
+
+function formatTime(seconds) {
+  if(seconds<60) return seconds.toFixed(1)+' s';
+  const total=Math.floor(seconds);
+  const hours=Math.floor(total/3600), minutes=Math.floor(total/60)%60;
+  return (hours ? hours+'h ' : '')+minutes+'m '+total%60+'s';
+}
 
 function compute(T){
   const V=Object.create(null); const order=[]; let calls=0, badges=0, searches=0;
@@ -50,7 +71,7 @@ function compute(T){
   for(const e of events){
     if(e.t>T) break;
     let v=V[e.video];
-    if(!v){v=V[e.video]={id:e.video,label:e.label||('Video '+e.video),kind:e.kind||'video',meta:e.meta||'',skipped:false,called:{},stages:{}};order.push(e.video);}
+    if(!v){v=V[e.video]={id:e.video,label:e.label||('Video '+(order.length+1)),kind:e.kind||'video',meta:e.meta||'',skipped:false,called:{},stages:{}};order.push(e.video);}
     if(e.label) v.label=e.label; if(e.kind) v.kind=e.kind; if(e.meta) v.meta=e.meta;
     if(e.stage==='visit'){
       v.skipped=true;
@@ -82,7 +103,7 @@ function render(){
   for(const id of r.order){
     const v=r.V[id];
     const act=!v.skipped&&STAGES.some(s=>v.stages[s]&&v.stages[s].state==='running');
-    h+='<div class="vid '+(v.skipped?'skipped':act?'active':'')+'"><div class="t">'+esc(v.label)+'</div><div class="m">'+esc(v.kind)+(v.meta?' · '+esc(v.meta):'')+'</div></div>';
+    h+='<div class="vid '+(v.skipped?'skipped':act?'active':'')+'"><div class="t" title="'+esc(v.id)+'">'+esc(v.label)+'</div><div class="m">'+esc(v.kind)+(v.meta?' · '+esc(v.meta):'')+'</div></div>';
     STAGES.forEach((s,i)=>{
       let c=v.stages[s]||{state:'idle',note:''};
       let cls='s-'+c.state, name=STATE_NAMES[c.state]||c.state;
@@ -97,16 +118,16 @@ function render(){
     });
   }
   g.innerHTML=h;
-  const L=$('log'); L.innerHTML=r.log.slice(-40).reverse().map(e=>'<div><b>'+e.t.toFixed(1)+'s</b> '+esc(e.video)+' · '+esc(e.stage)+' → '+(e.state==='skipped'?'<u>'+esc(STATE_NAMES[e.state])+'</u>':e.state==='failed'?'<i>'+esc(STATE_NAMES[e.state])+'</i>':esc(STATE_NAMES[e.state]||e.state))+(e.note?' ('+esc(e.note)+')':'')+'</div>').join('');
-  $('clock').textContent=T.toFixed(1)+' s';
-  if(mode==='replay') $('scrub').value=Math.min(100,(T/END())*100);
+  const L=$('log'); L.innerHTML=r.log.slice(-40).reverse().map(e=>'<div><b>'+formatTime(e.t)+'</b> '+esc(e.video)+' · '+esc(e.stage)+' → '+(e.state==='skipped'?'<u>'+esc(STATE_NAMES[e.state])+'</u>':e.state==='failed'?'<i>'+esc(STATE_NAMES[e.state])+'</i>':esc(STATE_NAMES[e.state]||e.state))+(e.note?' ('+esc(e.note)+')':'')+'</div>').join('');
+  $('clock').textContent=formatTime(T);
+  if(mode==='replay') $('scrub').value=END() ? Math.min(100,(T/END())*100) : 0;
 }
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 
 function tick(ts){
   if(mode==='replay'&&playing){
     now+=(ts-last)/1000*speed; if(now>=END()){now=END();playing=false;$('play').textContent='Play';}
-  } else if(mode==='live'){ now=Math.max(live.at(-1)?.t ?? 0,(performance.now()-liveStart)/1000); }
+  } else if(mode==='live'){ now=live.length ? live.at(-1).t+(performance.now()-liveAnchor)/1000 : 0; }
   last=ts; render(); requestAnimationFrame(tick);
 }
 requestAnimationFrame(ts=>{last=ts;tick(ts)});
@@ -120,16 +141,17 @@ function setMode(m){
   mode=m; $('mReplay').classList.toggle('on',m==='replay'); $('mLive').classList.toggle('on',m==='live');
   $('replayCtl').style.display=m==='replay'?'flex':'none'; $('liveCtl').style.display=m==='live'?'flex':'none';
   $('modeNote').textContent=m==='replay'?(replay[0]===SAMPLE[0]?'Replay of an illustrative session (demo timescale)':'Replay of imported session'):'Live events from the extension and backend';
-  if(m==='live'){events=live;liveStart=performance.now();now=0;} else {events=replay;now=0;playing=false;$('play').textContent='Play';}
+  if(m==='live'){events=live;now=live.at(-1)?.t ?? 0;} else {events=replay;now=0;playing=false;$('play').textContent='Play';}
 }
 $('mReplay').onclick=()=>setMode('replay');
 $('mLive').onclick=()=>setMode('live');
-$('sample').onclick=()=>{replay=SAMPLE.slice();setMode('replay');$('fileStatus').textContent='';};
+$('sample').onclick=()=>{imported=null;replay=SAMPLE.slice();setMode('replay');$('fileStatus').textContent='';};
 
 const {valid, parseEvents}=globalThis.TrustikDashboardEvents;
 function push(event){
   if(valid(event)) {
     live.push(event);
+    liveAnchor=performance.now();
     $('liveState').textContent='Receiving extension events';
   }
 }
@@ -138,10 +160,13 @@ window.TrustikDashboard={push};
 $('import').onchange=async ({target})=>{
   try {
     if(!target.files.length) return;
-    replay=parseEvents(await target.files[0].text());
+    imported=parseEvents(await target.files[0].text());
+    replay=compactReplay(imported);
     setMode('replay');
     now=replay.at(-1)?.t ?? 0;
-    $('fileStatus').textContent='Loaded '+replay.length+' events.';
+    const recorded=(imported.at(-1)?.t ?? 0)-(imported[0]?.t ?? 0);
+    $('fileStatus').textContent='Loaded '+replay.length+' events. Recorded span: '+formatTime(recorded)+
+      (recorded-END()>1 ? '. Replay: '+formatTime(END())+' with inactive gaps shortened.' : '.');
   } catch(error) {
     $('fileStatus').textContent=error instanceof SyntaxError ? 'Invalid JSON.' : error.message;
   } finally {
@@ -149,7 +174,7 @@ $('import').onchange=async ({target})=>{
   }
 };
 $('export').onclick=()=>{
-  const url=URL.createObjectURL(new Blob([JSON.stringify(events,null,2)],{type:'application/json'}));
+  const url=URL.createObjectURL(new Blob([JSON.stringify(mode==='replay' && imported ? imported : events,null,2)],{type:'application/json'}));
   const link=document.createElement('a');
   link.href=url;
   link.download='trustik-session-events.json';
