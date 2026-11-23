@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from app.main import create_app
+from app.models import AnalyzeResponse
 from test_gemini_only import REQ, cfg
 
 
@@ -49,3 +50,48 @@ async def test_local_media_rejects_wrong_origin_and_degrades_without_valid_input
         assert (await client.post(url, headers=headers)).status_code == 422
         assert (await client.post(url, headers=headers, content=b'x' * (3 * 1024 * 1024 + 1))).status_code == 413
         assert (await client.post(url, headers=headers, content=b'unsupported input')).json() == {'status': 'unavailable'}
+
+@pytest.mark.asyncio
+async def test_last_handle_skip_finishes_extraction_without_starting_evidence(tmp_path, monkeypatch):
+    from app.providers import MockGemini
+    from app.storage import AnalysisStorage
+
+    entered = asyncio.Event()
+    finish = asyncio.Event()
+    original = MockGemini.extract_video
+
+    async def extraction(self, *args, **kwargs):
+        entered.set()
+        await finish.wait()
+        return await original(self, *args, **kwargs)
+
+    async def evidence(*args, **kwargs):
+        pytest.fail('Evidence interpretation started after the final handle skipped')
+
+    monkeypatch.setattr(MockGemini, 'extract_video', extraction)
+    monkeypatch.setattr(MockGemini, 'evaluate_video', evidence)
+    database = str(tmp_path / 'skip.db')
+    app = create_app(replace(cfg(), database_path=database, event_log_path=None))
+    session = {'X-TikTrust-Session': 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 'X-TikTrust-Async': '1'}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        pending = (await client.post('/v1/analyze', json=REQ, headers=session)).json()
+        await asyncio.wait_for(entered.wait(), 1)
+        url = f"/v1/jobs/{pending['job_id']}"
+        params = {key: pending[key] for key in ('video_id', 'request_id')}
+        assert (await client.post(url + '/skip', params=params, headers=session)).status_code == 200
+        finish.set()
+        from app.jobs import AnalysisJobs
+        from app.models import AnalyzeRequest
+        key = AnalysisJobs(cfg()).key(AnalyzeRequest.model_validate(REQ), (None, 0))
+        storage = AnalysisStorage(database)
+        for _ in range(100):
+            row = storage.db.execute('SELECT result FROM analyses WHERE cache_key = ? ORDER BY id DESC LIMIT 1',
+                                     (key + ':skipped',)).fetchone()
+            if row:
+                break
+            await asyncio.sleep(.01)
+        assert row is not None
+        saved = AnalyzeResponse.model_validate_json(row[0])
+        assert saved.status == 'partial'
+        assert saved.extraction.claims
+        assert all('extraction' in stage.stage_id for stage in saved.pipeline_stages)

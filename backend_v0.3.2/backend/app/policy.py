@@ -216,7 +216,9 @@ def assess_video(claims: list[Claim], status: str, *, transcript_complete: bool,
     candidates_valid = extraction is not None and not any(r.importance == 'central' for r in extraction.rejected_claims)
     coverage_reported = bool(context and context.main_message_covered)
     verifiable = bool(context and context.main_message_verifiable)
-    adequately_assessed = (completed and not mock and transcript_complete and verifiable and coverage_reported
+    missing_visual = bool(extraction and extraction.visual_context and
+                          extraction.visual_context.needs_visual_context)
+    adequately_assessed = (not missing_visual and completed and not mock and transcript_complete and verifiable and coverage_reported
                            and centrality_agrees and candidates_valid and bool(material_ids) and not unresolved)
     all_supported = bool(material_ids) and len(supported) == len(material_ids)
     # A truncated caption track may hide the speaker rejecting the claim, so it cannot support a public warning.
@@ -279,6 +281,8 @@ def assess_video(claims: list[Claim], status: str, *, transcript_complete: bool,
         limitations = ['Grounded sources were not independently downloaded or checked; conclusions are provisional.']
     if not transcript_complete:
         limitations.append('Caption track may be incomplete or inaccurate.')
+    if missing_visual:
+        limitations.append('Material visual context has not been assessed.')
     if limited:
         limitations.append('Claim extraction reached max_claims; other claims may have been omitted.')
     if status == 'partial':

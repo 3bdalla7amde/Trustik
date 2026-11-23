@@ -178,8 +178,7 @@ class Analyzer:
                 extraction=extraction,centrality_conflict=centrality_conflict,
                 video_assessment=assessment or assess_video(
                     claims, status, transcript_complete=req.transcript.completeness == 'complete',
-                    limited=limited or bool(extraction and extraction.visual_context and
-                                            extraction.visual_context.needs_visual_context), mock=self.mock, extraction=extraction, context=context_evaluation,
+                    limited=limited, mock=self.mock, extraction=extraction, context=context_evaluation,
                     rule_version=self.rule_version,
                 ),
                 mock=self.mock,models={'claim_extractor':self.provider.model_id,
@@ -566,8 +565,7 @@ class Analyzer:
         t = time.perf_counter()
         assessment = assess_video(
             claims, 'partial' if had_error else 'completed', transcript_complete=req.transcript.completeness == 'complete',
-            limited=limited or bool(extraction and extraction.visual_context and
-                                            extraction.visual_context.needs_visual_context), mock=self.mock, extraction=extraction, context=context_evaluation,
+            limited=limited, mock=self.mock, extraction=extraction, context=context_evaluation,
             reasons=reasons, evidence_checked_at=checked_at,
             rule_version=self.rule_version,
         )

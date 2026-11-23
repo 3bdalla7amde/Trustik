@@ -213,7 +213,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         await feedSessions.add(_sender.tab?.id ?? 0, clean.map(item => item.video_id),
           Object.fromEntries(clean.filter(item => item.provenance.feed_index != null)
             .map(item => [item.video_id, item.provenance.feed_index])));
-        return sendResponse({ ok: true, ...pipeline.ingest(clean) });
+        const result = pipeline.ingest(clean);
+        const tab = _sender.tab?.id;
+        const opts = settings.get();
+        const previous = feedSessions.summary(tab)?.shadow_visits?.at(-1);
+        if (previous && opts.enableAdaptiveScheduler && !opts.schedulerShadowMode) {
+          const all = pipeline.list(1000);
+          const records = feedSessions.filter(tab, all).sort((a, b) => a.feed_rank - b.feed_rank);
+          const busy = all.filter(record => record.status === 'analyzing').length;
+          const forecast = shadowVisit(previous, records, previous, opts, busy, { refresh: true });
+          if (forecast) pipeline.visit(tab, forecast);
+        }
+        return sendResponse({ ok: true, ...result });
       }
       case MSG.GET_VIDEO: {
         const video = pipeline.getVideo(String(msg.video_id));

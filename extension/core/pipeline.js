@@ -52,7 +52,10 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
   function visit(tab, value) {
     if (value) visits.set(tab, value);
     else visits.delete(tab);
-    for (const [id, controller] of local) if (!current(id) && controller.activeVisit) controller.abort();
+    for (const [id, controller] of local) {
+      if (current(id)) controller.activeVisit = true;
+      else if (controller.activeVisit || !forecast(id, 'shadow_extraction_ids')) controller.abort();
+    }
     for (const [id, controller] of paid) {
       if (current(id)) controller.activeVisit = true;
       else if (controller.activeVisit || !forecast(id, 'shadow_analysis_ids')) controller.abort();
