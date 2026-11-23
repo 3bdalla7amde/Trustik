@@ -5,6 +5,8 @@ import { createRegistry } from '../core/registry.js';
 import { createLimiter } from '../core/limiter.js';
 import { newTimings } from '../core/timing.js';
 import { realClock } from '../core/clock.js';
+import { createLocalMediaProviders, createMediaRefs } from '../extractors/local-media.js';
+import { createNativeCaptions } from '../extractors/native-captions.js';
 import { sleep } from './_helpers.js';
 
 function harness(plan, extractors, { signals } = {}) {
@@ -27,6 +29,91 @@ function harness(plan, extractors, { signals } = {}) {
 const ok = (text, source = 'native_captions') => ({ outcome: 'ok', transcript: { text, language: 'en', source, completeness: 'complete' } });
 const stage = (o) => ({ after: [], run_if: 'always', ...o });
 const attempt = (video, id) => video.timings.attempts.find((a) => a.extractor_id === id);
+
+test('multimodal plan keeps usable native captions and skips both local providers', async () => {
+  const calls = [];
+  const localProviders = createLocalMediaProviders({ getRefs: (id) => { calls.push(id); } });
+  const native = createNativeCaptions({
+    fetchImpl: async () => new Response('WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nNative text\n'),
+  });
+  const { ctx, video, transcripts } = harness(DEFAULT_PLAN, [native, ...localProviders]);
+  video.metadata.caption_tracks = [{ language: 'eng-US' }];
+  ctx.store.getUrls = () => [{ language: 'eng-US', format: 'vtt', url: 'https://example.tiktokcdn.com/captions' }];
+  ctx.getSettings = () => ({ enableMultimodalFallback: true });
+
+  await runPlan(ctx);
+
+  assert.equal(video.transcript.text, 'Native text');
+  assert.deepEqual(transcripts, ['native_captions']);
+  assert.deepEqual(calls, []);
+  assert.equal(attempt(video, 'local_asr').reason, 'transcript_resolved');
+  assert.equal(attempt(video, 'local_ocr').reason, 'transcript_resolved');
+});
+
+test('multimodal plan uses local speech for an empty caption track only when enabled', async () => {
+  const calls = [];
+  const refs = createMediaRefs();
+  const native = { id: 'native_captions', run: async () => ok('  ') };
+  const providers = createLocalMediaProviders({
+    getRefs: refs.get,
+    transcribe: async ({ videoId }) => {
+      calls.push(videoId);
+      return { text: 'نص من الصوت', language: 'ar' };
+    },
+  });
+  const disabled = harness(DEFAULT_PLAN, [native, ...providers]);
+  refs.remember(disabled.video.video_id, { videoUrl: 'https://example.tiktokcdn.com/video' });
+  await runPlan(disabled.ctx);
+  assert.equal(disabled.video.transcript, null);
+  assert.deepEqual(calls, []);
+
+  const { ctx, video, transcripts } = harness(DEFAULT_PLAN, [native, ...providers]);
+  ctx.getSettings = () => ({ enableMultimodalFallback: true });
+  await runPlan(ctx);
+  assert.equal(attempt(video, 'native_captions').reason, 'empty_transcript');
+  assert.deepEqual(calls, [video.video_id]);
+  assert.deepEqual(transcripts, ['asr']);
+  assert.equal(video.transcript.language, 'ar');
+  assert.equal(attempt(video, 'local_ocr').reason, 'earlier_provider_succeeded');
+});
+
+test('multimodal plan falls back to ordered carousel OCR without fetching duplicate or disallowed slides', async () => {
+  const first = 'https://example.tiktokcdn.com/slide-a';
+  const second = 'https://example.tiktokcdn.com/slide-b';
+  const fetched = [];
+  const refs = createMediaRefs();
+  const providers = createLocalMediaProviders({
+    getRefs: refs.get,
+    transcribe: async () => assert.fail('carousel should skip speech recognition'),
+    fetchImpl: async (url, options) => {
+      fetched.push({ url, credentials: options.credentials, redirect: options.redirect });
+      return new Response(url === first ? 'أول' : 'ثاني');
+    },
+    detect: (blob) => blob.text(),
+  });
+  const { ctx, video, transcripts } = harness(DEFAULT_PLAN, [createNativeCaptions(), ...providers]);
+  refs.remember(video.video_id, {
+    slideCount: 4,
+    slides: [first, first, 'https://tiktokcdn.com.example.org/slide', second].map((url, index) => ({ index, url })),
+  });
+  let payload;
+  ctx.store.putPayload = (_id, _extractorId, value) => { payload = value; return 'ref'; };
+  ctx.getSettings = () => ({ enableMultimodalFallback: true });
+
+  await runPlan(ctx);
+
+  assert.equal(attempt(video, 'native_captions').reason, 'no_caption_track');
+  assert.equal(attempt(video, 'local_asr').outcome, 'none');
+  assert.deepEqual(fetched, [first, second].map(url => ({ url, credentials: 'omit', redirect: 'error' })));
+  assert.deepEqual(transcripts, ['ocr']);
+  assert.deepEqual(video.transcript, { text: 'أول\nثاني', language: 'und', source: 'ocr', completeness: 'truncated' });
+  assert.deepEqual(payload.pages, [
+    { index: 0, status: 'ok' },
+    { index: 1, status: 'duplicate', first_index: 0 },
+    { index: 2, status: 'unavailable' },
+    { index: 3, status: 'ok' },
+  ]);
+});
 
 test('validatePlan: default plan valid; cycles, unknown deps and duplicate providers rejected', () => {
   validatePlan(DEFAULT_PLAN);

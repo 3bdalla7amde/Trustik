@@ -66,6 +66,7 @@
         caption_tracks: (it.tracks || []).map((t) => ({ language: t.language, source: t.source, format: t.format })),
       },
       track_urls: it.tracks || [],
+      media: it.media,
       provenance: {
         ...(b.endpoint === 'dom:rendered-feed' ? { feed_index: it.index } : {}),
         feed_type: b.feed_type,

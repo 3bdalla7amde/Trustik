@@ -32,6 +32,17 @@ export const DEFAULT_PLAN = {
   ],
 };
 
+// Only the opt-in plan dispatches heavy local providers. Native captions keep first priority.
+const MULTIMODAL_PLAN = {
+  ...DEFAULT_PLAN,
+  stages: [...DEFAULT_PLAN.stages.filter(s => s.id !== 's_heavy'), {
+    id: 's_heavy', capability: 'transcript', after: ['s_captions'], run_if: 'transcript_unresolved',
+    mode: 'sequential_fallback', providers: [
+      { id: 'local_asr', timeout_ms: 20000 }, { id: 'local_ocr', timeout_ms: 15000 },
+    ],
+  }],
+};
+
 const MODES = ['sequential_fallback', 'parallel_all', 'parallel_race'];
 const RUN_IFS = ['always', 'transcript_unresolved'];
 const OUTCOMES = ['ok', 'none', 'failed', 'timeout', 'aborted'];
@@ -187,7 +198,9 @@ async function execStage(ctx, stage) {
 
 // ctx = { plan, video, registry, clock, limiter, store, getSettings, t(), hooks: { update(), transcript(video) } }
 export async function runPlan(ctx) {
-  const { plan, video } = ctx;
+  const { video } = ctx;
+  const plan = ctx.plan === DEFAULT_PLAN && ctx.getSettings().enableMultimodalFallback === true
+    ? MULTIMODAL_PLAN : ctx.plan;
   mark(video, 'plan_started', ctx.t());
   // Synchronous: queue every registered provider so status reads "extracting" immediately.
   for (const s of plan.stages) for (const p of s.providers) if (ctx.registry.get(p.id)) artifactFor(ctx, p);

@@ -8,6 +8,7 @@ import { createSettings } from './core/settings.js';
 import { sanitizeDiscovered } from './core/sanitize.js';
 import { MSG, PROTOCOL_VERSION } from './core/messages.js';
 import { metadataExtractor } from './extractors/metadata.js';
+import { createLocalMediaProviders, createMediaRefs } from './extractors/local-media.js';
 import { createNativeCaptions } from './extractors/native-captions.js';
 import { createAnalyzer } from './analysis/client.js';
 import { refreshFeed } from './core/feed-archive.js';
@@ -19,8 +20,8 @@ const store = createStore({ storage });
 const registry = createRegistry()
   .register(metadataExtractor)
   .register(createNativeCaptions());
-// Seams (not registered yet): probe_speech, probe_onscreen_text, asr_whisper_turbo, ocr_frames.
-// Registering an extractor with a matching id in DEFAULT_PLAN is all that is needed to enable one.
+const mediaRefs = createMediaRefs();
+for (const extractor of createLocalMediaProviders({ getRefs: id => mediaRefs.get(id) })) registry.register(extractor);
 
 const analyzer = createAnalyzer({
   getSettings: settings.get,
@@ -94,6 +95,7 @@ async function reloadTikTokTabs() {
 }
 
 async function runRefresh() {
+  mediaRefs.clear();
   const files = await refreshFeed({ pipeline, store, downloads: chrome.downloads, sessions: feedSessions });
   // Reload only AFTER the worker is warm and state is clean: the fresh page then meets a ready
   // worker and a hook with no stale per-page memory of the old feed.
@@ -115,7 +117,20 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       case MSG.DISCOVERED: {
         if (!feedSessions.accepts(_sender.tab?.id ?? 0, msg.session_id)) return sendResponse({ ok: false });
         if (!settings.get().enabled || !Array.isArray(msg.items)) return sendResponse({ ok: false });
-        const clean = msg.items.slice(0, 200).map(sanitizeDiscovered).filter(Boolean);
+        const clean = [];
+        for (const item of msg.items.slice(0, 200)) {
+          const video = sanitizeDiscovered(item);
+          if (!video) continue;
+          if (settings.get().enableMultimodalFallback || settings.get().enableVisualEnrichment) {
+            const refs = mediaRefs.remember(video.video_id, item.media);
+            if (refs) {
+              video.metadata.video_type = refs.kind;
+              video.metadata.video_duration_ms = refs.durationMs;
+              video.metadata.slide_count = refs.slideCount;
+            }
+          }
+          clean.push(video);
+        }
         await feedSessions.add(_sender.tab?.id ?? 0, clean.map(item => item.video_id),
           Object.fromEntries(clean.filter(item => item.provenance.feed_index != null)
             .map(item => [item.video_id, item.provenance.feed_index])));
