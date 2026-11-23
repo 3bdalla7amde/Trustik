@@ -240,6 +240,7 @@ test('visit abort sends exactly one skip while poll sleep is pending', async () 
   const visit = new AbortController();
   const sleeping = Promise.withResolvers();
   const wake = Promise.withResolvers();
+  const skipReply = Promise.withResolvers();
   let skips = 0;
   const analyzer = createAnalyzer({
     getSettings: settings,
@@ -249,7 +250,7 @@ test('visit abort sends exactly one skip while poll sleep is pending', async () 
       if (url.includes('/skip?')) {
         assert.equal(init.method, 'POST');
         skips++;
-        return Response.json({});
+        return skipReply.promise;
       }
       const { request_id, video_id } = JSON.parse(init.body);
       return Response.json({ job_id: 'a'.repeat(32), request_id, video_id }, { status: 202 });
@@ -261,9 +262,14 @@ test('visit abort sends exactly one skip while poll sleep is pending', async () 
     visit.abort();
     visit.abort();
     assert.equal(skips, 1);
-    assert.equal((await result).error.code, 'visit_skipped');
+    const outcome = await Promise.race([
+      result,
+      new Promise(resolve => setImmediate(() => resolve(null))),
+    ]);
+    assert.equal(outcome?.error.code, 'visit_skipped');
   } finally {
     wake.resolve();
+    skipReply.resolve(Response.json({}));
     await result;
   }
   assert.equal(skips, 1);

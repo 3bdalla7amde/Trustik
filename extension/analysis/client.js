@@ -98,11 +98,13 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
     const decoder = new TextDecoder('utf-8', { fatal: true });
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), s.analyzeDeadlineMs * 2 + 35000);
-    async function fetchTimed(endpoint, init) {
+    let skipRequest;
+    async function fetchTimed(endpoint, init, pollSignal) {
       const call = new AbortController();
       const abort = () => call.abort();
       ac.signal.addEventListener('abort', abort, { once: true });
-      if (ac.signal.aborted) call.abort();
+      pollSignal?.addEventListener('abort', abort, { once: true });
+      if (ac.signal.aborted || pollSignal?.aborted) call.abort();
       const timeout = setTimeout(() => call.abort(), 25000);
       network.requests++;
       if (endpoint.includes('/v1/jobs/')) network.poll_requests++;
@@ -131,6 +133,7 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
       finally {
         clearTimeout(timeout);
         ac.signal.removeEventListener('abort', abort);
+        pollSignal?.removeEventListener('abort', abort);
       }
     }
     try {
@@ -148,7 +151,6 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
           return failure(req, 'invalid analysis job', false, 'invalid_response', 'validation');
         }
         const jobUrl = s.backendUrl.replace(/\/+$/, '') + '/v1/jobs/' + pending.job_id;
-        let skipRequest;
         let wake;
         const abort = () => {
           if (session?.id) {
@@ -168,21 +170,18 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
             wake = undefined;
           }
         };
-        const skipped = async () => {
-          await skipRequest;
-          return failure(req, 'visit ended', false, 'visit_skipped', 'transport');
-        };
+        const skipped = () => failure(req, 'visit ended', false, 'visit_skipped', 'transport');
         try {
           let pollDelay = Math.min(5000, Math.max(250, Number(pending.poll_after_ms) || 1000));
           if (pending.progress && !visitSignal?.aborted) reportProgress(pending.progress);
           let pollFailures = 0;
           for (;;) {
             await duringVisit(() => sleepImpl(pollDelay, visitSignal));
-            if (visitSignal?.aborted) return await skipped();
+            if (visitSignal?.aborted) return skipped();
             if (ac.signal.aborted) return failure(req, 'analysis job timed out', true, 'timeout', 'transport');
             try {
-              res = await duringVisit(() => fetchTimed(jobUrl, { credentials: 'omit' }));
-              if (visitSignal?.aborted) return await skipped();
+              res = await duringVisit(() => fetchTimed(jobUrl, { credentials: 'omit' }, visitSignal));
+              if (visitSignal?.aborted) return skipped();
               pollFailures = 0;
             } catch (error) {
               // One dropped poll must not throw away a job the backend is still working on.
@@ -215,12 +214,16 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
       return failure(req, String(e?.message || e), true, 'transport_error', 'transport');
     } finally {
       clearTimeout(timer);
-      const previous = rec.timings.backend_network ?? {};
-      rec.timings.backend_network = Object.fromEntries(
-        Object.entries(network).map(([key, value]) => [key, (previous[key] ?? 0) + value]),
-      );
-      rec.timings.backend_network.analysis_runs = (previous.analysis_runs ?? 0) + 1;
-      try { await onNetwork(session, network); } catch { /* The analysis result remains available if telemetry persistence fails. */ }
+      const finishNetwork = async () => {
+        const previous = rec.timings.backend_network ?? {};
+        rec.timings.backend_network = Object.fromEntries(
+          Object.entries(network).map(([key, value]) => [key, (previous[key] ?? 0) + value]),
+        );
+        rec.timings.backend_network.analysis_runs = (previous.analysis_runs ?? 0) + 1;
+        try { await onNetwork(session, network); } catch { /* The analysis result remains available if telemetry persistence fails. */ }
+      };
+      if (skipRequest) void skipRequest.then(finishNetwork);
+      else await finishNetwork();
     }
   }
 
