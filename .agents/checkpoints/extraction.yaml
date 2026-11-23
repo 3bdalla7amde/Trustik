@@ -3,24 +3,37 @@
   "role": "extraction",
   "branch": "feat/multimedia-extraction",
   "base_commit": "f8aef914df55548b74f33db154d4290f757758de",
-  "last_verified_commit": "f8aef914df55548b74f33db154d4290f757758de",
-  "status": "pending",
-  "current_milestone": "Caption-first media acquisition and local extraction",
-  "completed": [],
-  "files_changed": [],
+  "last_verified_commit": "c84e0888aad88290ffa8e39c6c4011a85c1915e2",
+  "status": "in_progress",
+  "current_milestone": "Opt-in loopback ASR adapter",
+  "completed": [
+    "Caption-first fallback plan with fixture coverage for native success, opt-in ASR, and ordered carousel OCR"
+  ],
+  "files_changed": [
+    "extension/background.js",
+    "extension/capture/bridge.js",
+    "extension/capture/feed-core.js",
+    "extension/core/plan.js",
+    "extension/extractors/local-media.js",
+    "extension/test/plan.test.js"
+  ],
   "contracts_used": [
     "shared/contracts/v0.4.json"
   ],
   "tests": {
-    "command": null,
-    "passing": null,
-    "failing": null,
-    "last_run_utc": null
+    "passing": 3,
+    "failing": 0,
+    "last_run_utc": "2026-11-23T18:40:59.2982352+00:00",
+    "command": "node --test --test-name-pattern 'multimodal plan' extension/test/plan.test.js"
   },
   "blockers": [],
-  "known_risks": [],
-  "uncommitted_work": "See role worktree; this assignment records the Gate 0 handoff.",
-  "next_exact_action": "Prove caption success skips local work, plus fallback and carousel behavior.",
+  "known_risks": [
+    "ASR provider uses an injected test double and has no worker adapter yet.",
+    "Live TikTok media, Chrome TextDetector availability, and video-frame OCR were not tested."
+  ],
+  "uncommitted_work": null,
+  "next_exact_action": "Implement the approved opt-in, bounded loopback ASR adapter while keeping /v1/analyze text-only.",
   "owner_approval_needed": false,
-  "last_updated_utc": "2026-11-23T13:24:15.945986+00:00"
+  "last_updated_utc": "2026-11-23T18:40:59.2982352+00:00",
+  "manual_test": "Load the feature branch in Chrome with multimodal fallback enabled and open a captionless TikTok carousel. Check that available slide text stays in source order if TextDetector is available."
 }
