@@ -140,6 +140,7 @@ $('import').onchange=async ({target})=>{
     if(!target.files.length) return;
     replay=parseEvents(await target.files[0].text());
     setMode('replay');
+    now=replay.at(-1)?.t ?? 0;
     $('fileStatus').textContent='Loaded '+replay.length+' events.';
   } catch(error) {
     $('fileStatus').textContent=error instanceof SyntaxError ? 'Invalid JSON.' : error.message;
