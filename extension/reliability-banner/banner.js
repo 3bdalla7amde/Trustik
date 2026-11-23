@@ -127,8 +127,9 @@
   let lastVisit;
   const onVisitScroll = () => schedule();
   function updateVisitSettings(settings) {
-    const enabled = settings?.enabled !== false && settings?.enableAdaptiveScheduler === true;
-    liveVisits = enabled && settings.schedulerShadowMode === false;
+    const enabled = settings?.enabled !== false &&
+      (settings?.enableAdaptiveScheduler === true || settings?.enableDashboardEvents === true);
+    liveVisits = enabled && settings.enableAdaptiveScheduler === true && settings.schedulerShadowMode === false;
     if (observeVisits === enabled) return;
     observeVisits = enabled;
     if (enabled) {

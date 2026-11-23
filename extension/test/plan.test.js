@@ -242,3 +242,23 @@ test('ASR honors explicit full coverage and caps; sampled frame OCR stays unknow
   text = 'x'.repeat(20001);
   assert.equal((await asr.run({ video_id }, ctx)).transcript.completeness, 'truncated');
 });
+
+for (const [name, photo, hasCaptions, expected] of [
+  ['no captions falls back to running ASR', false, false, ['captions:running', 'captions:fallback', 'asr:running']],
+  ['native captions make ASR and OCR unnecessary', false, true, ['captions:running', 'captions:done', 'asr:na', 'ocr:na']],
+  ['photo post goes straight to OCR', true, false, ['captions:na', 'asr:na', 'ocr:running']],
+]) {
+  test(name, async () => {
+    const { ctx, video } = harness(DEFAULT_PLAN, [
+      { id: 'native_captions', run: async () => hasCaptions ? ok('caption') : { outcome: 'none' } },
+      { id: 'local_asr', run: async () => photo ? { outcome: 'none' } : ok('audio', 'asr') },
+      { id: 'local_ocr', run: async () => ok('slide', 'ocr') },
+    ]);
+    if (photo) video.metadata.video_type = 'photo_carousel';
+    ctx.getSettings = () => ({ enableMultimodalFallback: true });
+    const events = [];
+    ctx.hooks.dashboard = (stage, state) => events.push(stage + ':' + state);
+    await runPlan(ctx);
+    assert.deepEqual(events.slice(0, expected.length), expected);
+  });
+}

@@ -2,6 +2,7 @@
 // Defaults for deadlines and concurrency are PLACEHOLDERS, not measured values.
 export const DEFAULT_SETTINGS = {
   enabled: true,
+  enableDashboardEvents: false,
   enableMultimodalFallback: false,
   enableAdaptiveScheduler: false,
   schedulerShadowMode: true,
@@ -20,7 +21,7 @@ const clamp = (v, lo, hi, d) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, 
 export function sanitizeSettings(s) {
   const out = { ...DEFAULT_SETTINGS, ...(s || {}) };
   out.enabled = out.enabled !== false;
-  for (const key of ['enableMultimodalFallback', 'enableAdaptiveScheduler', 'enableVisualEnrichment', 'enableSpeculativeGemini']) {
+  for (const key of ['enableDashboardEvents', 'enableMultimodalFallback', 'enableAdaptiveScheduler', 'enableVisualEnrichment', 'enableSpeculativeGemini']) {
     out[key] = out[key] === true;
   }
   out.schedulerShadowMode = out.schedulerShadowMode !== false;

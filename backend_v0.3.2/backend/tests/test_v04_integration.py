@@ -176,3 +176,40 @@ async def test_local_media_reserves_primary_slot_and_releases_slots(monkeypatch)
             if not primary.done():
                 primary.cancel()
             await asyncio.gather(primary, optional, return_exceptions=True)
+
+@pytest.mark.asyncio
+async def test_dashboard_reads_paid_completion_after_skip_without_private_data(monkeypatch):
+    from app.providers import MockGemini
+
+    entered = asyncio.Event()
+    finish = asyncio.Event()
+    model = MockGemini('supported', 0)
+    original = model.extract_video
+
+    async def extraction(*args, **kwargs):
+        entered.set()
+        await finish.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(model, 'extract_video', extraction)
+    monkeypatch.setattr('app.main.create_reasoner', lambda *args, **kwargs: model)
+    app = create_app(cfg('live', gemini_api_key='test', event_log_path=None))
+    headers = {'X-TikTrust-Session': 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+               'X-TikTrust-Async': '1', 'X-TikTrust-Dashboard': '1'}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        pending = (await client.post('/v1/analyze', json=REQ, headers=headers)).json()
+        await asyncio.wait_for(entered.wait(), 1)
+        url = '/v1/jobs/' + pending['job_id']
+        assert (await client.get(url + '/dashboard')).status_code == 404
+        params = {key: pending[key] for key in ('video_id', 'request_id')}
+        assert (await client.post(url + '/skip', params=params, headers=headers)).status_code == 200
+        finish.set()
+        for _ in range(100):
+            batch = (await client.get(url + '/dashboard', headers=headers)).json()
+            if batch['done']:
+                break
+            await asyncio.sleep(.01)
+        assert batch == {
+            'done': True, 'skip_cursor': 1,
+            'events': [{'stage': 'extract', 'state': 'running'}, {'stage': 'extract', 'state': 'done'}],
+        }

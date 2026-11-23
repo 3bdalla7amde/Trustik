@@ -526,6 +526,10 @@ class PageRetriever:
 
     async def _load(self, url: str, transfer: Transfer, trace) -> PageResult:
         started = time.perf_counter()
+        def dashboard(stage, state):
+            if trace:
+                trace('dashboard_stage', stage=stage, state=state)
+
         final_url = None
         truncated = False
 
@@ -542,11 +546,15 @@ class PageRetriever:
                 if time.perf_counter() >= transfer.deadline:
                     raise TimeoutError
                 transfer.started = True
+                dashboard('fetch', 'running')
                 html, final_url, truncated = await self._download(url, transfer)
+                dashboard('fetch', 'done')
                 retrieved_at = datetime.now(timezone.utc).isoformat()
                 transfer.enter('extraction')
+                dashboard('crawl', 'running')
                 try:
                     text, published_on, *used = await self.extractor(html, final_url)
+                    dashboard('crawl', 'done')
                 except PageFailure:
                     raise
                 except Exception as exc:
@@ -566,6 +574,8 @@ class PageRetriever:
         except asyncio.CancelledError:
             report('cancelled')
             raise
+        if meta.status != 'retrieved' and transfer.started:
+            dashboard('crawl' if final_url is not None else 'fetch', 'failed')
         report(meta.status, meta.error_code, meta.extractor)
         meta.body_truncated = truncated or None
         meta.duration_ms = round((time.perf_counter() - started) * 1000, 3)

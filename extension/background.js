@@ -6,6 +6,7 @@ import { createStore } from './core/store.js';
 import { createRegistry } from './core/registry.js';
 import { createPipeline } from './core/pipeline.js';
 import { createSettings } from './core/settings.js';
+import { createDashboardBus } from './core/dashboard-bus.js';
 import { sanitizeDiscovered } from './core/sanitize.js';
 import { MSG, PROTOCOL_VERSION } from './core/messages.js';
 import { metadataExtractor } from './extractors/metadata.js';
@@ -18,6 +19,22 @@ import { refreshFeed } from './core/feed-archive.js';
 const storage = chrome.storage.local;
 const feedSessions = createFeedSessions(storage);
 const settings = createSettings(storage);
+const dashboardPorts = new Set();
+const dashboard = createDashboardBus({
+  enabled: () => settings.get().enableDashboardEvents,
+  publish: event => {
+    for (const port of dashboardPorts) {
+      try { port.postMessage([event]); }
+      catch { dashboardPorts.delete(port); }
+    }
+  },
+});
+chrome.runtime.onConnect?.addListener(port => {
+  if (port.name !== 'trustik-dashboard') return;
+  port.postMessage(dashboard.events());
+  dashboardPorts.add(port);
+  port.onDisconnect.addListener(() => dashboardPorts.delete(port));
+});
 const store = createStore({ storage });
 const registry = createRegistry()
   .register(metadataExtractor)
@@ -125,7 +142,7 @@ function notify() {
 
 
 const pipeline = createPipeline({
-  store, registry, analyzer, getSettings: settings.get, notify,
+  store, registry, analyzer, getSettings: settings.get, notify, dashboard,
   isInFeed: id => feedSessions.includes(id),
   feedRank: id => feedSessions.rank(id),
   onVisual: queueVisual,
@@ -206,14 +223,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (refreshing && WAIT_FOR_REFRESH.has(msg.type)) await refreshing.catch(() => {});
     switch (msg.type) {
       case MSG.PAGE_SESSION:
-        if (settings.get().enableAdaptiveScheduler) pipeline.endVisit(_sender.tab?.id ?? 0);
+        if (settings.get().enableAdaptiveScheduler || settings.get().enableDashboardEvents) pipeline.endVisit(_sender.tab?.id ?? 0);
         await feedSessions.begin(_sender.tab?.id ?? 0, msg.session_id);
         notify();
         return sendResponse({ ok: true });
       case 'SHADOW_VISIT': {
         const tab = _sender.tab?.id;
         const opts = settings.get();
-        if (!opts.enabled || !opts.enableAdaptiveScheduler ||
+        if (!opts.enabled || (!opts.enableAdaptiveScheduler && !opts.enableDashboardEvents) ||
             !Number.isInteger(tab) || !msg.session_id || !feedSessions.accepts(tab, msg.session_id) ||
             !Number.isFinite(msg.timestamp_ms) || msg.timestamp_ms < 0 ||
             (msg.video_id !== null && (typeof msg.video_id !== 'string' || !/^\d{8,}$/.test(msg.video_id)))) {
@@ -227,7 +244,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         const busy = all.filter(record => record.status === 'analyzing').length;
         await feedSessions.shadow(tab, previous => {
           const forecast = shadowVisit(previous, records, msg, opts, busy);
-          if (!opts.schedulerShadowMode && forecast && forecast !== previous) {
+          if (opts.enableDashboardEvents && (!opts.enableAdaptiveScheduler || opts.schedulerShadowMode) &&
+              forecast && forecast !== previous) {
+            pipeline.dashboardVisit(tab, { ...forecast, session_id: msg.session_id });
+          }
+          if (opts.enableAdaptiveScheduler && !opts.schedulerShadowMode && forecast && forecast !== previous) {
             pipeline.visit(tab, { ...forecast, session_id: msg.session_id });
             notify();
           }

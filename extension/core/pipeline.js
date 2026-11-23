@@ -12,11 +12,13 @@ import { createLimiter } from './limiter.js';
 import { realClock } from './clock.js';
 import { orderVideos } from './video-order.js';
 import { publicationTime } from './sanitize.js';
+import '../ui/assessment-copy.js';
+import '../reliability-banner/placement.js';
 
 const MAX_PROVENANCE = 50;
 const ANALYSIS_MARKS = ['analyze_sent', 'analyze_received', 'result_ready'];
 
-export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer = null, clock = realClock, getSettings = () => ({}), notify = () => {}, log = () => {}, isInFeed = () => true, feedRank = () => 0, onVisual = null, onVisitChange = null, onPrimaryLocal = null }) {
+export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer = null, clock = realClock, getSettings = () => ({}), notify = () => {}, log = () => {}, isInFeed = () => true, feedRank = () => 0, onVisual = null, onVisitChange = null, onPrimaryLocal = null, dashboard = null }) {
   validatePlan(plan);
   const limiter = createLimiter();
   const runtime = new Map(); // video_id -> { t0, reruns, running }
@@ -35,6 +37,11 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
   const activeVisit = id => [...visits.entries()].find(([, value]) => value.video_id === id);
   const matchesVisit = (job, value) => !!job && !!value &&
     canPublishForVisit({ ...job, state: 'completed' }, { ...value, active: true });
+  const dashboardVisits = new Map();
+  const dashboardId = (id, active = activeVisit(id) ??
+    [...dashboardVisits.entries()].find(([, value]) => value.video_id === id)) => active
+    ? [id, active[0], active[1].visit_generation, active[1].session_id].join(':')
+    : id + ':preload';
   const canUpdate = job => matchesVisit(job, visits.get(job?.tab));
   const view = (rec, tab) => {
     if (!rec || !adaptive() || tab == null) return rec;
@@ -65,7 +72,21 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     }
   }
 
+  function dashboardVisit(tab, value) {
+    if (!getSettings().enableDashboardEvents || !dashboard) return;
+    const previous = dashboardVisits.get(tab);
+    if (matchesVisit(previous, value)) return;
+    if (previous?.video_id) dashboard.skip(dashboardId(previous.video_id, [tab, previous]));
+    if (value?.video_id) {
+      dashboardVisits.set(tab, value);
+      dashboard.emit(dashboardId(value.video_id, [tab, value]), 'feed', 'done');
+    } else {
+      dashboardVisits.delete(tab);
+    }
+  }
+
   function visit(tab, value) {
+    dashboardVisit(tab, value);
     if (value) visits.set(tab, value);
     else visits.delete(tab);
     for (const [id, controller] of local) {
@@ -163,11 +184,13 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       r.attempted = true;
       r.activeAttempted ||= controller.activeVisit;
     }
+    const row = dashboard && getSettings().enableDashboardEvents && dashboardId(rec.video_id);
     const ctx = {
       plan, video: rec, registry, clock, limiter, store, getSettings,
       t: tOf(rec.video_id), signal: controller?.signal,
       allowMedia: () => !adaptive() || current(rec.video_id),
-      hooks: { update: () => changed(rec), transcript: () => onTranscript(rec) },
+      hooks: { update: () => changed(rec), transcript: () => onTranscript(rec),
+        dashboard: row ? (stage, state) => dashboard.emit(row, stage, state) : undefined },
     };
     return track(
       runQueued(ctx)
@@ -269,6 +292,11 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       paid.set(id, controller);
     }
     manual.delete(id);
+    const dashboardRow = getSettings().enableDashboardEvents && dashboard ? dashboardId(id) : null;
+    if (dashboardRow) {
+      dashboard.emit(dashboardRow, 'extract', 'queued');
+      dashboard.observe(dashboardRow);
+    }
     const t = tOf(id);
     try {
       mark(rec, 'analyze_sent', t());
@@ -277,6 +305,8 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       const started = clock.now();
       const result = await analyzer.analyze(rec, {
         visitSignal: controller?.signal,
+        onDashboardStage: dashboardRow ? (stage, state) =>
+          dashboard.serverStage(dashboardRow, stage, state) : undefined,
         visit: controller?.visit,
         canPublishProgress: controller ? () => canUpdate(controller.visit) && !controller.signal.aborted : undefined,
         onClaimsExtracted() {
@@ -300,6 +330,15 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
         return;
       }
       rec.analysis = result;
+      if (dashboardRow && !result.mock) {
+        const candidate = { ...rec, analysis: result, status: result.status };
+        const placement = globalThis.TikTrustBannerPlacement;
+        const strict = placement.display({ ...candidate, v04: true }, id);
+        const legacy = placement.display({ ...candidate, v04: false }, id);
+        dashboard.emit(dashboardRow, 'badge', strict ? 'done' : 'nobadge', strict?.text, {
+          ...(legacy?.text ? { legacy: legacy.text } : {}),
+        });
+      }
       if (controller) rec.analysis_visit = controller.visit;
       if (result.extraction?.visual_context?.needs_visual_context) onVisual?.(rec, result.extraction.visual_context, controller?.signal);
       mark(rec, 'result_ready', t());
@@ -354,6 +393,9 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       if (!existing) {
         const rec = newRecord(item);
         store.create(rec);
+        dashboard?.emit(dashboardId(rec.video_id), 'feed', 'done', undefined, {
+          kind: rec.metadata.video_type === 'photo_carousel' ? 'carousel' : 'video',
+        });
         store.putUrls(rec.video_id, item.track_urls);
         created++;
         if (!adaptive()) startVideo(rec);
@@ -430,6 +472,7 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
   return {
     ingest,
     visit,
+    dashboardVisit,
     signalFor: id => paid.get(id)?.signal,
     visitFor: id => paid.get(id)?.visit,
     canUpdate,
@@ -464,6 +507,7 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       paid.clear();
       manual.clear();
       visits.clear();
+      dashboardVisits.clear();
       analysisQueue.clear();
       activeAnalyses.clear();
       runtime.clear();

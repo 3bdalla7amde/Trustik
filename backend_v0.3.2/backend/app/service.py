@@ -118,6 +118,19 @@ class Analyzer:
                               if published_at and published_at <= time.time() else None)
         model_attempts: dict[str, tuple[float, int]] = {}
 
+        def dashboard(stage, state):
+            if self.event_log:
+                self.event_log('dashboard_stage', stage=stage, state=state)
+
+        def dashboard_stage(stage):
+            if stage == extraction_stage:
+                return 'extract'
+            if stage.startswith('grounded_search_'):
+                return 'serper'
+            if stage == 'evidence_interpretation_video':
+                return 'analysis'
+            return None
+
         def record(stage,started,status,*,code=None,category=None,count=None,provider=None,model=None,validation_check=None):
             attempt_start, number = model_attempts.get(stage, (started, None))
             attempt=Attempt(attempt_id=new_id('attempt'),stage_id=stage,provider=provider or self.provider.provider_id,
@@ -125,6 +138,10 @@ class Analyzer:
                             duration_ms=elapsed(attempt_start),result_count=count,mock=self.mock,
                             model=model, attempt_number=number, validation_check=validation_check)
             stages.append(attempt)
+            name = dashboard_stage(stage)
+            if name:
+                dashboard(name, 'done' if status in {'ok', 'empty'} else
+                          'skipped' if code == 'visit_skipped' else 'failed')
             if self.event_log:
                 self.event_log("pipeline_stage", analysis_id=analysis_id, **attempt.model_dump(exclude_none=True))
             return attempt.attempt_id
@@ -133,6 +150,8 @@ class Analyzer:
             async def guarded_operation():
                 if not interested():
                     raise ProviderFailure('visit_skipped')
+                if name := dashboard_stage(stage):
+                    dashboard(name, 'running')
                 return await operation()
 
             budget = self.model_stages.get(role)
@@ -269,6 +288,8 @@ class Analyzer:
             validation_check = None
             try:
                 timeout = min(remaining, self.settings.provider_timeout)
+                if reasoner is None and (name := dashboard_stage(stage)):
+                    dashboard(name, 'running')
                 result = (await call_model('checking', stage, reasoner, operation, timeout) if reasoner is not None
                           else await asyncio.wait_for(operation(), timeout=timeout))
                 count = result_count(result)
@@ -410,6 +431,11 @@ class Analyzer:
                 for cl, item in zip(claims, extracted, strict=True)
             ))
             timings.document_retrieval_ms = elapsed(started)
+        if self.page_retriever is None or not any(
+                evidence.document_retrieval and evidence.document_retrieval.attempted
+                for claim in claims for evidence in claim.evidence):
+            dashboard('fetch', 'na')
+            dashboard('crawl', 'na')
         documents = [e.document_retrieval for c in claims for e in c.evidence if e.document_retrieval is not None]
         failures = Counter(d.error_code or d.status for d in documents if d.status not in {'retrieved', 'not_selected'})
         timings.evidence_retrieval = EvidenceRetrievalStats(

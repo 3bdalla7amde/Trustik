@@ -83,7 +83,7 @@ def create_app(config: Settings | None = None, *, transport: httpx.AsyncBaseTran
     app=FastAPI(title='TikTrust backend',version='0.1.1',lifespan=lifespan)
     app.add_middleware(CORSMiddleware,allow_origins=list(settings.allowed_origins),
         allow_credentials=False,allow_methods=['GET','POST','OPTIONS'],
-        allow_headers=['Content-Type','X-Mock-Scenario','X-Mock-Delay-Ms','Authorization','X-TikTrust-Async','X-TikTrust-Session','X-TikTrust-Visual'])
+        allow_headers=['Content-Type','X-Mock-Scenario','X-Mock-Delay-Ms','Authorization','X-TikTrust-Async','X-TikTrust-Session','X-TikTrust-Visual','X-TikTrust-Dashboard'])
     jobs = AnalysisJobs(settings)
     model_stages = ({
         'extraction': ModelStage('extraction', settings.extraction_limits),
@@ -210,7 +210,14 @@ def create_app(config: Settings | None = None, *, transport: httpx.AsyncBaseTran
 
         session_id = valid_session_id(request.headers.get('X-TikTrust-Session'))
 
+        dashboard = [] if request.headers.get('X-TikTrust-Dashboard') == '1' and settings.mode != 'mock' else None
+
         def trace(event, **fields):
+            if dashboard is not None and event == 'dashboard_stage':
+                dashboard.append({'stage': fields['stage'], 'state': fields['state']})
+                return
+            if event == 'dashboard_stage':
+                return
             event_log(event, session_id=session_id, **correlation, **fields)
 
         visual_context = request.headers.get('X-TikTrust-Visual') == '1'
@@ -246,7 +253,13 @@ def create_app(config: Settings | None = None, *, transport: httpx.AsyncBaseTran
         for old in list(job_requests):
             if old not in jobs.handles:
                 job_requests.pop(old, None)
+                dashboard_skips.pop(old, None)
+                dashboard_handles.discard(old)
         job_requests[handle] = parsed
+        if dashboard is not None:
+            dashboard_handles.add(handle)
+            if not hasattr(task, 'dashboard_events'):
+                task.dashboard_events = dashboard
         if request.headers.get('X-TikTrust-Async') == '1':
             await asyncio.sleep(0)
             if task.done() and not task.cancelled() and task.exception() is None:
@@ -266,6 +279,9 @@ def create_app(config: Settings | None = None, *, transport: httpx.AsyncBaseTran
             return fail(payload,code='internal',detail='Analysis storage or execution failed',
                         http_status=500,started=started,retryable=True)
 
+    dashboard_skips = {}
+    dashboard_handles = set()
+
     @app.post('/v1/jobs/{job_id}/skip')
     async def skip(job_id: str, request: Request):
         if settings.bearer_token and not compare_digest(request.headers.get('authorization', ''), 'Bearer ' + settings.bearer_token):
@@ -278,8 +294,24 @@ def create_app(config: Settings | None = None, *, transport: httpx.AsyncBaseTran
                 or request.query_params.get('video_id') != parsed.video_id
                 or request.query_params.get('request_id') != parsed.request_id):
             return JSONResponse(status_code=404, content={'status': 'unavailable'})
+        if hasattr(entry[0], 'dashboard_events'):
+            dashboard_skips.setdefault(job_id, len(entry[0].dashboard_events))
         jobs.skip(job_id)
         return {'job_id': job_id, 'status': 'skipped'}
+
+    @app.get('/v1/jobs/{job_id}/dashboard')
+    async def dashboard_poll(job_id: str, request: Request, cursor: int = 0):
+        if settings.bearer_token and not compare_digest(request.headers.get('authorization', ''), 'Bearer ' + settings.bearer_token):
+            return JSONResponse(status_code=401, content={'status': 'unauthorized'})
+        entry = jobs.handles.get(job_id)
+        session = valid_session_id(request.headers.get('X-TikTrust-Session'))
+        if (not entry or job_id not in dashboard_handles or entry[2][1] != session
+                or time.monotonic() - entry[1] >= 600
+                or not hasattr(entry[0], 'dashboard_events')):
+            return JSONResponse(status_code=404, content={'status': 'unavailable'})
+        task = entry[0]
+        return {'events': task.dashboard_events[max(0, cursor):], 'done': task.done(),
+                'skip_cursor': dashboard_skips.get(job_id)}
 
     @app.get('/v1/jobs/{job_id}')
     async def poll(job_id:str, request:Request):

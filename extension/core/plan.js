@@ -90,7 +90,20 @@ function record(ctx, p, art, outcome, reason, started, ended) {
   });
 }
 
+const dashboardStages = { native_captions: 'captions', local_asr: 'asr', local_ocr: 'ocr' };
+
+function dashboardProvider(ctx, id, state) {
+  const stage = dashboardStages[id];
+  if (!ctx.hooks.dashboard || !stage) return;
+  if (ctx.video.metadata.video_type === 'photo_carousel' && stage !== 'ocr') {
+    if (state === 'running' || state === 'na') ctx.hooks.dashboard(stage, 'na');
+    return;
+  }
+  ctx.hooks.dashboard(stage, state);
+}
+
 function skipProvider(ctx, p, reason) {
+  dashboardProvider(ctx, p.id, ['visit_ended', 'outside_active_visit'].includes(reason) ? 'skipped' : 'na');
   const t = ctx.t();
   record(ctx, p, artifactFor(ctx, p), 'skipped', reason, t, t);
   ctx.hooks.update();
@@ -132,6 +145,7 @@ async function runProvider(ctx, stage, p, parentSignal) {
   const signal = parentSignal ? AbortSignal.any([ac.signal, parentSignal]) : ac.signal;
   const started = ctx.t();
   art.status = 'running';
+  dashboardProvider(ctx, p.id, 'running');
   ctx.hooks.update();
 
   const timeoutMs = p.timeout_ms ?? stage.provider_timeout_ms ?? FALLBACK_PROVIDER_TIMEOUT_MS;
@@ -172,6 +186,10 @@ async function runProvider(ctx, stage, p, parentSignal) {
   const ended = ctx.t();
   const newTranscript = outcome === 'ok' ? apply(ctx, ext, res, art) : false;
   record(ctx, p, art, outcome, reason, started, ended);
+  dashboardProvider(ctx, p.id, {
+    ok: 'done', none: p.id === 'local_ocr' ? 'na' : 'fallback',
+    aborted: 'skipped', failed: 'failed', timeout: 'failed',
+  }[outcome] ?? 'na');
   if (newTranscript) ctx.hooks.transcript(ctx.video);
   else ctx.hooks.update();
   return { outcome };
