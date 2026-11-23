@@ -73,6 +73,7 @@
     if (record?.video_id !== videoId) return null;
     const analysis = record?.analysis;
     if (analysis && analysis.video_id !== videoId) return null;
+    if (record.status === 'no_checkable_claims' || analysis?.status === 'no_checkable_claims') return null;
     const copy = globalThis.TikTrustAssessmentCopy;
     const neutral = text => ({ color: 'neutral', text });
     if (!analysis) {
@@ -86,7 +87,7 @@
       return record.status ? neutral(copy.processing(record.status)) : null;
     }
     if (analysis.mock) return neutral('Synthetic test result');
-    if (['failed', 'no_checkable_claims'].includes(analysis.status)) return neutral(copy.processing(analysis.status));
+    if (analysis.status === 'failed') return neutral(copy.processing(analysis.status));
     const inconclusive = () => neutral(analysis.status === 'partial'
       ? copy.processing('partial')
       : copy.finding(record.analysis.video_assessment?.label === 'unassessed' ? 'unassessed' : 'needs_double_check'));
