@@ -31,9 +31,12 @@ let visualTimer;
 function queueVisual(record, context, signal) {
   if (!settings.get().enableVisualEnrichment || visualQueue.size >= 8 ||
       record.visual_coverage || signal?.aborted) return;
-  record.visual_coverage = { status: 'queued', context, material_missing: true };
+  const visit = pipeline.visitFor(record.video_id) ?? record.analysis_visit;
+  if (signal && !pipeline.canUpdate(visit)) return;
+  const coverage = { status: 'queued', context, material_missing: true, ...(visit ? { visit } : {}) };
+  record.visual_coverage = coverage;
   const controller = new AbortController();
-  visualQueue.set(record.video_id, { record, signal, controller });
+  visualQueue.set(record.video_id, { record, coverage, signal, controller, visit });
   visualTimer ??= setTimeout(runVisual, 500);
 }
 
@@ -45,25 +48,25 @@ async function runVisual() {
     visualTimer = setTimeout(runVisual, 500);
     return;
   }
-  const [id, { record, signal, controller }] = visualQueue.entries().next().value;
+  const [id, { record, coverage, signal, controller, visit }] = visualQueue.entries().next().value;
   visualQueue.delete(id);
-  visualRunning = { id, controller };
+  visualRunning = { id, controller, visit };
   const deadline = AbortSignal.timeout(125000);
   const combined = AbortSignal.any([deadline, controller.signal, ...(signal ? [signal] : [])]);
   try {
     combined.throwIfAborted();
     const result = await registry.get('local_ocr').run(record, { signal: combined });
-    record.visual_coverage.status = result.outcome === 'ok' ? 'text_extracted' : 'unavailable';
+    coverage.status = result.outcome === 'ok' ? 'text_extracted' : 'unavailable';
     if (result.outcome === 'ok') {
-      record.visual_coverage.artifact = { transcript: result.transcript, ...result.payload };
+      coverage.artifact = { transcript: result.transcript, ...result.payload };
     }
   } catch {
-    record.visual_coverage.status = (signal?.aborted || controller.signal.aborted) ? 'skipped' : 'unavailable';
+    coverage.status = (signal?.aborted || controller.signal.aborted) ? 'skipped' : 'unavailable';
   } finally {
     visualRunning = null;
     if (store.get(id) === record) {
       store.touch(id);
-      notify();
+      if (!visit || pipeline.canUpdate(visit)) notify();
     }
     if (visualQueue.size) visualTimer = setTimeout(runVisual, 500);
   }
@@ -108,8 +111,15 @@ const pipeline = createPipeline({
   feedRank: id => feedSessions.rank(id),
   onVisual: queueVisual,
   onVisitChange(isCurrent) {
-    for (const [id, item] of visualQueue) if (item.signal && !isCurrent(id)) item.controller.abort();
-    if (visualRunning && !isCurrent(visualRunning.id)) visualRunning.controller.abort();
+    for (const [id, item] of visualQueue) {
+      if (item.visit && !pipeline.canUpdate(item.visit)) {
+        item.controller.abort();
+        visualQueue.delete(id);
+      }
+    }
+    if (visualRunning && (visualRunning.visit ? !pipeline.canUpdate(visualRunning.visit) : !isCurrent(visualRunning.id))) {
+      visualRunning.controller.abort();
+    }
   },
   onPrimaryLocal: () => visualRunning?.controller.abort(),
   log: (...a) => console.warn('[tiktrust]', ...a),
@@ -177,8 +187,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (refreshing && WAIT_FOR_REFRESH.has(msg.type)) await refreshing.catch(() => {});
     switch (msg.type) {
       case MSG.PAGE_SESSION:
-        await feedSessions.begin(_sender.tab?.id ?? 0, msg.session_id);
         if (settings.get().enableAdaptiveScheduler) pipeline.endVisit(_sender.tab?.id ?? 0);
+        await feedSessions.begin(_sender.tab?.id ?? 0, msg.session_id);
         notify();
         return sendResponse({ ok: true });
       case 'SHADOW_VISIT': {
@@ -196,9 +206,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           return sendResponse({ ok: false });
         }
         const busy = all.filter(record => record.status === 'analyzing').length;
-        let forecast;
-        await feedSessions.shadow(tab, previous => (forecast = shadowVisit(previous, records, msg, opts, busy)));
-        if (!opts.schedulerShadowMode && forecast) pipeline.visit(tab, forecast);
+        await feedSessions.shadow(tab, previous => {
+          const forecast = shadowVisit(previous, records, msg, opts, busy);
+          if (!opts.schedulerShadowMode && forecast && forecast !== previous) {
+            pipeline.visit(tab, { ...forecast, session_id: msg.session_id });
+            notify();
+          }
+          return forecast;
+        });
         return sendResponse({ ok: true });
       }
       case MSG.DISCOVERED: {
@@ -230,19 +245,22 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           const records = feedSessions.filter(tab, all).sort((a, b) => a.feed_rank - b.feed_rank);
           const busy = all.filter(record => record.status === 'analyzing').length;
           const forecast = shadowVisit(previous, records, previous, opts, busy, { refresh: true });
-          if (forecast) pipeline.visit(tab, forecast);
+          if (forecast) pipeline.visit(tab, { ...forecast, session_id: msg.session_id ?? feedSessions.summary(tab)?.id });
         }
         return sendResponse({ ok: true, ...result });
       }
       case MSG.GET_VIDEO: {
-        const video = pipeline.getVideo(String(msg.video_id));
+        const video = pipeline.getVideo(String(msg.video_id), _sender.tab?.id ?? msg.tab_id ?? 0);
         const opts = settings.get();
         const v04 = opts.enableMultimodalFallback || opts.enableVisualEnrichment ||
           (opts.enableAdaptiveScheduler && !opts.schedulerShadowMode);
         return sendResponse({ ok: true, video: video && { ...video, v04 } });
       }
-      case MSG.LIST_VIDEOS:
-        return sendResponse({ ok: true, session: feedSessions.summary(msg.tab_id ?? _sender.tab?.id ?? 0), videos: feedSessions.filter(msg.tab_id ?? _sender.tab?.id ?? 0, pipeline.list(1000)).slice(0, Math.min(Number(msg.limit) || 200, 1000)) });
+      case MSG.LIST_VIDEOS: {
+        const tab = msg.tab_id ?? _sender.tab?.id ?? 0;
+        const videos = pipeline.list(1000).map(record => pipeline.getVideo(record.video_id, tab));
+        return sendResponse({ ok: true, session: feedSessions.summary(tab), videos: feedSessions.filter(tab, videos).slice(0, Math.min(Number(msg.limit) || 200, 1000)) });
+      }
       case MSG.RETRY_ANALYSIS:
         return sendResponse({ ok: pipeline.retryAnalysis(String(msg.video_id)) });
       case MSG.ANALYZE_VIDEO:
@@ -251,15 +269,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return sendResponse({ ok: true, settings: settings.get() });
       case MSG.SET_SETTINGS: {
         const updated = await settings.set(msg.patch);
-        const opts = settings.get();
-    const savedVisits = opts.enableAdaptiveScheduler && !opts.schedulerShadowMode
-      ? feedSessions.tabIds().flatMap(tab => {
-          const session = feedSessions.summary(tab);
-          const active = session?.shadow_visits?.at(-1);
-          return active?.video_id ? [[tab, { ...active, session_id: session.id }]] : [];
-        })
-      : [];
-    pipeline.resume(savedVisits);
+        pipeline.resume();
         return sendResponse({ ok: true, settings: updated });
       }
       case MSG.CLEAR_ALL:

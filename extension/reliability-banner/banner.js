@@ -123,10 +123,12 @@
   }
 
   let observeVisits = false;
+  let liveVisits = false;
   let lastVisit;
   const onVisitScroll = () => schedule();
   function updateVisitSettings(settings) {
     const enabled = settings?.enabled !== false && settings?.enableAdaptiveScheduler === true;
+    liveVisits = enabled && settings.schedulerShadowMode === false;
     if (observeVisits === enabled) return;
     observeVisits = enabled;
     if (enabled) {
@@ -148,14 +150,26 @@
     const session = globalThis.tikTrustVisitSession?.();
     if (!session) return;
     const id = document.visibilityState === 'hidden' ? null : currentVideo(document, location.href, innerHeight, covers)?.id ?? null;
-    if (lastVisit?.id === id) return;
+    if (lastVisit?.id === id && lastVisit?.session === session) return;
     const player = [...document.querySelectorAll('video')].find(video => !video.paused && !video.ended &&
       (video.closest('[data-tiktrust-video-id]')?.getAttribute('data-tiktrust-video-id') === id));
-    const visit = { id };
+    const visit = { id, session, pending: liveVisits };
     lastVisit = visit;
+    if (liveVisits) {
+      generation++;
+      cache.clear();
+      for (const anchor of mounted.keys()) remove(anchor);
+    }
     chrome.runtime.sendMessage({ type: 'SHADOW_VISIT', v: 1, session_id: session, video_id: id,
       timestamp_ms: performance.now(), video_duration_ms: Number.isFinite(player?.duration) ? player.duration * 1000 : null
-    }).then(reply => { if (!reply?.ok && lastVisit === visit) lastVisit = undefined; }).catch(() => {
+    }).then(reply => {
+      if (lastVisit !== visit) return;
+      if (!reply?.ok) lastVisit = undefined;
+      else {
+        visit.pending = false;
+        if (liveVisits) schedule();
+      }
+    }).catch(() => {
       if (lastVisit === visit) lastVisit = undefined;
     });
   }
@@ -164,6 +178,7 @@
     frame = 0;
     if (!document.body) return;
     observeVisit();
+    if (liveVisits && lastVisit?.pending) return;
     const active = new Set();
     const placements = new Set();
     for (const anchor of document.querySelectorAll(descriptions)) {

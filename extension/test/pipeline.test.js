@@ -345,3 +345,46 @@ test('live scheduling defers paid lookahead and analyzes the current visit first
   await s.pipeline.idle();
   assert.equal(s.pipeline.getVideo(items[0].video_id).analysis.video_id, items[0].video_id);
 });
+
+test('rapid A-B-A visits persist the first paid result without publishing it to the second A visit', async () => {
+  const [a, b] = batch(2);
+  const released = [Promise.withResolvers(), Promise.withResolvers()];
+  const firstA = Promise.withResolvers();
+  const secondA = Promise.withResolvers();
+  let aCalls = 0;
+  const stack = await makeStack({
+    backendUrl: 'http://127.0.0.1:8000',
+    settingsPatch: { enableAdaptiveScheduler: true, schedulerShadowMode: false, analysisConcurrency: 2 },
+    analyzerFetch: async (_url, init) => {
+      const req = JSON.parse(init.body);
+      if (req.video_id !== a.video_id) return Response.json(mockResponse(req));
+      const index = aCalls++;
+      [firstA, secondA][index]?.resolve(req.request_id);
+      await released[index].promise;
+      return Response.json(mockResponse(req));
+    },
+  });
+  const visit = (record, visit_generation) => stack.pipeline.visit(1, {
+    video_id: record.video_id, session_id: 'session-a', visit_generation,
+  });
+  stack.pipeline.ingest([a, b]);
+  visit(a, 1);
+  try {
+    const oldId = await firstA.promise;
+    visit(b, 2);
+    visit(a, 3);
+    released[0].resolve();
+    for (let i = 0; i < 50 && aCalls < 2; i++) await sleep(5);
+    assert.equal(stack.pipeline.getVideo(a.video_id, 1).analysis, null);
+    await stack.store.flush();
+    const saved = stack.storage.data['v:' + a.video_id].stale_analysis;
+    assert.equal(saved.result.request_id, oldId);
+    assert.equal(saved.visit.visit_generation, 1);
+    assert.equal(aCalls, 2);
+    released[1].resolve();
+    assert.equal(await stack.pipeline.idle(1000), true);
+    assert.equal(stack.pipeline.getVideo(a.video_id, 1).analysis.request_id, await secondA.promise);
+  } finally {
+    for (const gate of released) gate.resolve();
+  }
+});

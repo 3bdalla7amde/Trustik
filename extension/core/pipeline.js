@@ -5,6 +5,7 @@
 // Orphan detection: when a worker starts, nothing is in flight in this process, so any record
 // still in discovered/extracting/analysis_queued/analyzing is an orphan by definition.
 import { runPlan, validatePlan, DEFAULT_PLAN } from './plan.js';
+import { canPublishForVisit } from './job-lifecycle.js';
 import { deriveStatus } from './status.js';
 import { newTimings, mark, round1, addRunMarker } from './timing.js';
 import { createLimiter } from './limiter.js';
@@ -31,6 +32,21 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
   let quotaUntil = 0;
   const adaptive = () => getSettings().enableAdaptiveScheduler && !getSettings().schedulerShadowMode;
   const current = id => [...visits.values()].some(visit => visit.video_id === id);
+  const activeVisit = id => [...visits.entries()].find(([, value]) => value.video_id === id);
+  const matchesVisit = (job, value) => !!job && !!value &&
+    canPublishForVisit({ ...job, state: 'completed' }, { ...value, active: true });
+  const canUpdate = job => matchesVisit(job, visits.get(job?.tab));
+  const view = (rec, tab) => {
+    if (!rec || !adaptive() || tab == null) return rec;
+    const value = visits.get(tab);
+    const analysis = matchesVisit(rec.analysis_visit, value) ? rec.analysis : null;
+    const analysis_progress = matchesVisit(paid.get(rec.video_id)?.visit, value) ? rec.analysis_progress : null;
+    const visible = { ...rec, analysis, analysis_progress };
+    if (visible.visual_coverage?.visit && !matchesVisit(visible.visual_coverage.visit, value)) delete visible.visual_coverage;
+    delete visible.stale_analysis;
+    visible.status = deriveStatus(visible, { analyzerEnabled: analyzerEnabled() });
+    return visible;
+  };
   const forecast = (id, field) => [...visits.values()].some(visit => visit[field]?.includes(id));
   const shouldPay = id => current(id) || manual.has(id) ||
     (Date.now() >= quotaUntil && forecast(id, 'shadow_analysis_ids'));
@@ -57,11 +73,23 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       else if (controller.activeVisit || !forecast(id, 'shadow_extraction_ids')) controller.abort();
     }
     for (const [id, controller] of paid) {
-      if (current(id)) controller.activeVisit = true;
-      else if (controller.activeVisit || !forecast(id, 'shadow_analysis_ids')) controller.abort();
+      if (controller.visit) {
+        if (!canUpdate(controller.visit)) controller.abort();
+      } else if (value?.video_id === id && !controller.signal.aborted) {
+        controller.visit = { ...value, tab };
+      } else if (!forecast(id, 'shadow_analysis_ids')) controller.abort();
     }
     onVisitChange?.(current);
     const rec = value && store.get(value.video_id);
+    if (rec?.analysis_visit && !matchesVisit(rec.analysis_visit, value) &&
+        !canUpdate(rec.analysis_visit)) {
+      rec.stale_analysis = { visit: rec.analysis_visit, result: rec.analysis };
+      clearAnalysis(rec);
+    }
+    if (rec?.visual_coverage?.visit && !canUpdate(rec.visual_coverage.visit)) {
+      delete rec.visual_coverage;
+      store.touch(rec.video_id);
+    }
     if (rec?.transcript && !rec.analysis) startAnalysis(rec);
     dispatchLocal();
     scheduleAnalysis();
@@ -78,12 +106,12 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
   };
   const tOf = (id) => () => round1(clock.now() - rt(id).t0);
 
-  function changed(rec) {
+  function changed(rec, publish = true) {
     const settings = getSettings();
     if (settings.enableMultimodalFallback || settings.enableVisualEnrichment || adaptive()) rec.v04 = true;
     rec.status = deriveStatus(rec, { analyzerEnabled: analyzerEnabled() });
     store.touch(rec.video_id);
-    notify(rec);
+    if (publish) notify(rec);
   }
 
   function track(p) {
@@ -236,7 +264,8 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     activeAnalyses.set(id, false);
     const controller = adaptive() ? new AbortController() : null;
     if (controller) {
-      controller.activeVisit = current(id);
+      const active = activeVisit(id);
+      if (active) controller.visit = { ...active[1], tab: active[0] };
       paid.set(id, controller);
     }
     manual.delete(id);
@@ -248,6 +277,8 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       const started = clock.now();
       const result = await analyzer.analyze(rec, {
         visitSignal: controller?.signal,
+        visit: controller?.visit,
+        canPublishProgress: controller ? () => canUpdate(controller.visit) && !controller.signal.aborted : undefined,
         onClaimsExtracted() {
           if (mine !== epoch) return;
           activeAnalyses.set(id, true);
@@ -261,16 +292,25 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
           result.pipeline_stages?.some(stage => stage.error_category === 'rate_limit')) {
         quotaUntil = Date.now() + Math.max(60_000, result.error?.retry_after_ms ?? 0);
       }
-      if (controller?.signal.aborted) {
+      if (controller && (controller.signal.aborted || !canUpdate(controller.visit))) {
+        if (result.error?.code !== 'visit_skipped') {
+          rec.stale_analysis = { visit: controller.visit ?? null, result };
+        }
         clearAnalysis(rec);
         return;
       }
       rec.analysis = result;
+      if (controller) rec.analysis_visit = controller.visit;
       if (result.extraction?.visual_context?.needs_visual_context) onVisual?.(rec, result.extraction.visual_context, controller?.signal);
       mark(rec, 'result_ready', t());
     } catch (error) {
       if (mine !== epoch || controller?.signal.aborted) return;
       log('analysis_error', id, error);
+      if (controller && !canUpdate(controller.visit)) {
+        clearAnalysis(rec);
+        return;
+      }
+      if (controller) rec.analysis_visit = controller.visit;
       rec.analysis = {
         status: 'failed', claims: [],
         error: { code: 'internal', message: 'Video analysis failed unexpectedly.', retryable: true },
@@ -279,11 +319,11 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       if (mine === epoch) {
         activeAnalyses.delete(id);
         paid.delete(id);
-        if (controller?.signal.aborted && !rec.analysis) {
+        if (controller && !rec.analysis && current(id)) {
           clearAnalysis(rec);
           startAnalysis(rec);
         }
-        if (store.get(id) === rec) changed(rec);
+        if (store.get(id) === rec) changed(rec, !controller || canUpdate(controller.visit));
         scheduleAnalysis();
       }
     }
@@ -300,6 +340,7 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
 
   function clearAnalysis(rec) {
     rec.analysis = null;
+    delete rec.analysis_visit;
     rec.analysis_progress = null;
     for (const m of ANALYSIS_MARKS) rec.timings.marks[m] = null;
     rec.timings.analyze_round_trip_ms = null;
@@ -390,11 +431,13 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     ingest,
     visit,
     signalFor: id => paid.get(id)?.signal,
+    visitFor: id => paid.get(id)?.visit,
+    canUpdate,
     endVisit: tab => visit(tab, null),
     resume,
     analyzeSaved,
     retryAnalysis,
-    getVideo: (id) => store.get(id) || null,
+    getVideo: (id, tab) => view(store.get(id) || null, tab),
     list: (limit = 200) => orderVideos(store.all()).slice(0, limit),
     // Resolves when no job is in flight, or after timeoutMs (default: wait as long as it takes).
     // Returns true if the pipeline really is idle.

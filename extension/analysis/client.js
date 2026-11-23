@@ -224,15 +224,16 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
     }
   }
 
-  async function analyze(rec, { onClaimsExtracted, visitSignal } = {}) {
-    const session = getNetworkSession(rec.video_id);
+  async function analyze(rec, { onClaimsExtracted, visitSignal, visit, canPublishProgress = () => true } = {}) {
+    const session = visit?.session_id ? { id: visit.session_id, tab: visit.tab, video_id: rec.video_id }
+      : getNetworkSession(rec.video_id);
     let extractionReported = false;
     function reportProgress(progress) {
       if (progress.claims_extracted === true && !extractionReported) {
         extractionReported = true;
         onClaimsExtracted?.();
       }
-      onProgress(rec, progress);
+      if (canPublishProgress()) onProgress(rec, progress);
     }
     try {
       let result = await analyzeOnce(rec, session, reportProgress, visitSignal);
@@ -248,7 +249,7 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
       }
       return result;
     } finally {
-      onProgress(rec, null);
+      if (canPublishProgress()) onProgress(rec, null);
     }
   }
 
