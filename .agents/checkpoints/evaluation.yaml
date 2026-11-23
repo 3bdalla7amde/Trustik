@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "role": "evaluation",
+  "branch": "test/multimodal-evaluation",
+  "base_commit": "f8aef914df55548b74f33db154d4290f757758de",
+  "last_verified_commit": "f8aef914df55548b74f33db154d4290f757758de",
+  "status": "pending",
+  "current_milestone": "Offline replay and measurement",
+  "completed": [],
+  "files_changed": [],
+  "contracts_used": [
+    "shared/contracts/v0.4.json"
+  ],
+  "tests": {
+    "command": null,
+    "passing": null,
+    "failing": null,
+    "last_run_utc": null
+  },
+  "blockers": [],
+  "known_risks": [],
+  "uncommitted_work": "See role worktree; this assignment records the Gate 0 handoff.",
+  "next_exact_action": "Publish sample counts and units, test fixture isolation and compare baseline.",
+  "owner_approval_needed": false,
+  "last_updated_utc": "2026-11-23T13:24:15.945986+00:00"
+}

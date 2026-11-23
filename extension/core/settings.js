@@ -2,6 +2,11 @@
 // Defaults for deadlines and concurrency are PLACEHOLDERS, not measured values.
 export const DEFAULT_SETTINGS = {
   enabled: true,
+  enableMultimodalFallback: false,
+  enableAdaptiveScheduler: false,
+  schedulerShadowMode: true,
+  enableVisualEnrichment: false,
+  enableSpeculativeGemini: false,
   backendUrl: '', // empty = analysis disabled; the pipeline stops at "transcript_ready"
   preferredLanguages: [],
   maxClaims: 5,
@@ -15,6 +20,10 @@ const clamp = (v, lo, hi, d) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, 
 export function sanitizeSettings(s) {
   const out = { ...DEFAULT_SETTINGS, ...(s || {}) };
   out.enabled = out.enabled !== false;
+  for (const key of ['enableMultimodalFallback', 'enableAdaptiveScheduler', 'enableVisualEnrichment', 'enableSpeculativeGemini']) {
+    out[key] = out[key] === true;
+  }
+  out.schedulerShadowMode = out.schedulerShadowMode !== false;
   out.backendUrl = typeof out.backendUrl === 'string' && /^https?:\/\//i.test(out.backendUrl.trim()) ? out.backendUrl.trim() : '';
   out.preferredLanguages = Array.isArray(out.preferredLanguages)
     ? out.preferredLanguages.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim()).slice(0, 10)

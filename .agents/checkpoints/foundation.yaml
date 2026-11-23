@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "role": "foundation",
+  "branch": "chore/agent-foundation",
+  "base_commit": "f8aef914df55548b74f33db154d4290f757758de",
+  "last_verified_commit": "f8aef914df55548b74f33db154d4290f757758de",
+  "status": "review",
+  "current_milestone": "Shared internal contracts and feature settings",
+  "completed": [
+    "Versioned internal contracts, strict default settings, lifecycle invariants, assignment and recovery records"
+  ],
+  "files_changed": [
+    "shared/contracts/v0.4.json",
+    "extension/core/job-lifecycle.js",
+    "extension/core/settings.js",
+    "docs/v0.4-foundation.md",
+    ".agents/"
+  ],
+  "contracts_used": [
+    "shared/contracts/v0.4.json"
+  ],
+  "tests": {
+    "command": "python -m pytest -q backend_v0.3.2/backend/tests/test_v04_contracts.py && node --test extension/test/job-lifecycle.test.js",
+    "passing": 15,
+    "failing": 0,
+    "last_run_utc": "2026-11-23T13:24:15.945986+00:00"
+  },
+  "blockers": [],
+  "known_risks": [],
+  "uncommitted_work": "See role worktree; this assignment records the Gate 0 handoff.",
+  "next_exact_action": "Run contract and extension suites; publish non-main branch for review.",
+  "owner_approval_needed": false,
+  "last_updated_utc": "2026-11-23T13:24:15.945986+00:00"
+}
