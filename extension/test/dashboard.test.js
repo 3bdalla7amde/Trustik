@@ -1,0 +1,58 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import '../debug/dashboard-events.js';
+const { parseEvents } = globalThis.TrustikDashboardEvents;
+import { createDashboardBus } from '../core/dashboard-bus.js';
+
+test('rejects invalid imported events', () => {
+  assert.throws(() => parseEvents('[{"t":0,"video":"1","stage":"unknown","state":"done"}]'));
+  assert.throws(() => parseEvents('[{"t":0,"video":"1","stage":"badge","state":"done"}]'));
+  assert.equal(parseEvents('[{"t":0,"video":"1","stage":"feed","state":"done"}]').length, 1);
+});
+
+test('rejects private fields and HTTP strings', () => {
+  const event = { t: 0, video: '1', stage: 'feed', state: 'done' };
+  for (const field of ['url', 'token', 'key', 'transcript', 'text']) {
+    assert.throws(() => parseEvents(JSON.stringify([{ ...event, [field]: 'private' }])));
+  }
+  assert.throws(() => parseEvents(JSON.stringify([{ ...event, note: 'https://example.com' }])));
+  const bus = createDashboardBus({ enabled: () => true });
+  bus.emit('1', 'feed', 'done', 'https://example.com');
+  assert.deepEqual(bus.events(), []);
+});
+
+test('skip preserves running extract and suppresses downstream starts', () => {
+  const bus = createDashboardBus({ enabled: () => true });
+  bus.emit('1:1', 'extract', 'running');
+  bus.skip('1:1');
+  bus.emit('1:1', 'serper', 'running');
+  bus.emit('1:1', 'extract', 'done');
+  assert.deepEqual(bus.events().map(({ stage, state }) => [stage, state]), [
+    ['extract', 'running'], ['visit', 'skipped'], ['extract', 'done'],
+    ...['serper', 'fetch', 'crawl', 'analysis', 'badge'].map(stage => [stage, 'skipped']),
+  ]);
+  bus.emit('1:2', 'extract', 'running');
+  assert.equal(bus.events().at(-1).video, '1:2');
+});
+
+test('dashboard bus is off by default', () => {
+  const bus = createDashboardBus();
+  bus.emit('1', 'feed', 'done');
+  assert.deepEqual(bus.events(), []);
+});
+
+
+test('late polling preserves the skip boundary until all in-flight searches finish', () => {
+  const bus = createDashboardBus({ enabled: () => true });
+  bus.emit('v:1', 'extract', 'queued');
+  bus.observe('v:1');
+  bus.skip('v:1');
+  for (const [stage, state] of [
+    ['extract', 'running'], ['extract', 'done'],
+    ['serper', 'running'], ['serper', 'running'], ['visit', 'skipped'],
+    ['serper', 'done'], ['serper', 'done'],
+  ]) bus.serverStage('v:1', stage, state);
+  const events = bus.events();
+  const afterSkip = events.slice(events.findIndex(event => event.stage === 'visit') + 1);
+  assert.deepEqual(afterSkip.map(event => event.state), ['done', 'done', 'skipped', 'skipped', 'skipped', 'skipped']);
+});
