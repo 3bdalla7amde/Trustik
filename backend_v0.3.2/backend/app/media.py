@@ -45,7 +45,8 @@ async def media_result(mode, source, slot):
 def install_media(app):
     token = os.getenv('TIKTRUST_MEDIA_TOKEN', '')
     origin = os.getenv('TIKTRUST_MEDIA_ORIGIN', '')
-    slots = asyncio.Semaphore(1)
+    primary_slot = asyncio.Semaphore(1)
+    optional_slot = asyncio.Semaphore(1)
 
     @app.post('/v1/local-media/{mode}')
     async def extract(mode: str, request: Request):
@@ -59,6 +60,7 @@ def install_media(app):
             raise HTTPException(403, 'Media extraction unavailable')
         if mode not in ('asr', 'slide', 'frames') or request.headers.get('content-type') != 'application/octet-stream':
             raise HTTPException(415, 'Unsupported media request')
+        slots = optional_slot if mode == 'frames' else primary_slot
         if slots.locked():
             raise HTTPException(429, 'Local extraction busy')
         await slots.acquire()

@@ -95,3 +95,65 @@ async def test_last_handle_skip_finishes_extraction_without_starting_evidence(tm
         assert saved.status == 'partial'
         assert saved.extraction.claims
         assert all('extraction' in stage.stage_id for stage in saved.pipeline_stages)
+
+@pytest.mark.asyncio
+async def test_local_media_reserves_primary_slot_and_releases_slots(monkeypatch):
+    from app import media
+
+    origin = 'chrome-extension://' + 'a' * 32
+    token = 'test-token-not-a-real-secret'
+    monkeypatch.setenv('TIKTRUST_MEDIA_ORIGIN', origin)
+    monkeypatch.setenv('TIKTRUST_MEDIA_TOKEN', token)
+    headers = {'Origin': origin, 'Authorization': 'Bearer ' + token,
+               'Content-Type': 'application/octet-stream'}
+    entered = {mode: asyncio.Event() for mode in ('asr', 'frames')}
+    finish = asyncio.Event()
+
+    class Process:
+        returncode = None
+
+        async def communicate(self, source):
+            entered[self.mode].set()
+            await self.finished.wait()
+            self.returncode = 0
+            return b'{"status":"ok"}', b''
+
+        def kill(self):
+            self.returncode = -1
+            self.finished.set()
+
+        async def wait(self):
+            return self.returncode
+
+    async def spawn(*args, **kwargs):
+        if args[-1] == 'slide':
+            raise OSError('worker unavailable')
+        process = Process()
+        process.mode = args[-1]
+        process.finished = finish if process.mode == 'frames' else asyncio.Event()
+        return process
+
+    monkeypatch.setattr(media.asyncio, 'create_subprocess_exec', spawn)
+    app = create_app(replace(cfg(), event_log_path=None))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url='http://127.0.0.1:8000') as client:
+        async def post(mode):
+            return await client.post('/v1/local-media/' + mode, headers=headers, content=b'x')
+
+        optional = asyncio.create_task(post('frames'))
+        primary = asyncio.create_task(post('asr'))
+        try:
+            await asyncio.wait_for(entered['frames'].wait(), 1)
+            await asyncio.wait_for(entered['asr'].wait(), 1)
+            assert (await post('frames')).status_code == 429
+            assert (await post('slide')).status_code == 429
+            primary.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await primary
+            assert (await post('slide')).json() == {'status': 'unavailable'}
+            assert (await post('slide')).status_code == 200
+        finally:
+            finish.set()
+            if not primary.done():
+                primary.cancel()
+            await asyncio.gather(primary, optional, return_exceptions=True)
