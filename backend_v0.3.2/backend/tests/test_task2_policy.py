@@ -9,7 +9,7 @@ from test_gemini_only import EXTRACT, HITS, REQ, cfg, context_reply, response, s
 from test_task1_contract import synthetic_claim
 
 
-async def check(claims, review, *, completeness='complete', failed_query=None, minimum=None):
+async def check(claims, review, *, completeness='complete', failed_query=None, minimum=None, source='native_captions'):
     def handler(request):
         body = json.loads(request.content)
         if request.url.host == 'google.serper.dev':
@@ -25,7 +25,7 @@ async def check(claims, review, *, completeness='complete', failed_query=None, m
                      transport=httpx.MockTransport(handler))
     request = {**REQ, 'transcript': {
         **REQ['transcript'], 'text': ' '.join(claim['source_quote'] for claim in claims) or 'Hello, everyone.',
-        'completeness': completeness,
+        'completeness': completeness, 'source': source,
     }}
     return valid(await send(app, request))
 
@@ -228,3 +228,20 @@ async def test_supported_central_claim_with_secondary_detail(stance, label):
         reason = next(r for r in assessment['reasons'] if r['code'] == 'secondary_claim_contradicted')
         assert reason['claim_ids'] == [output['claims'][1]['claim_id']]
         assert reason['evidence_ids'] == output['claims'][1]['assessment']['contradicting_evidence_ids']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source,completeness,stance,trusted,misinformation', [
+    pytest.param('ocr', 'complete', 'support', True, False, id='full-carousel'),
+    pytest.param('ocr', 'truncated', 'support', False, False, id='unavailable-slide'),
+    pytest.param('asr', 'truncated', 'contradict', False, False, id='capped-asr'),
+    pytest.param('ocr', 'unknown', 'contradict', False, False, id='sampled-frames'),
+    pytest.param('asr', 'complete', 'contradict', False, True, id='complete-asr'),
+])
+async def test_media_badges_require_complete_coverage(source, completeness, stance, trusted, misinformation):
+    claim = synthetic_claim('The council opened on Monday.')
+    output = await check([claim], lambda prompt: review_with_stances(prompt, stance),
+                         source=source, completeness=completeness)
+    trace = output['video_assessment']['policy_trace']
+    assert trace['trusted_eligible'] is trusted
+    assert trace['misinformation_eligible'] is misinformation

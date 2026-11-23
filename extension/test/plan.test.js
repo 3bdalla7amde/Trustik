@@ -200,3 +200,39 @@ test('run_if transcript_unresolved: later stage is skipped once a transcript exi
   assert.equal(attempt(video, 'heavy').outcome, 'skipped');
   assert.equal(attempt(video, 'heavy').reason, 'transcript_resolved');
 });
+
+test('carousel OCR marks complete only when every slide is readable and text fits', async () => {
+  const video_id = '7000000000000000001';
+  const refs = createMediaRefs();
+  const [, ocr] = createLocalMediaProviders({
+    getRefs: refs.get, fetchImpl: async () => new Response('image'),
+    detect: async () => ({ text: 'The council opened on Monday.' }),
+  });
+  const slides = [0, 1].map(index => ({ index, url: 'https://example.tiktokcdn.com/slide-' + index }));
+  const ctx = { signal: new AbortController().signal };
+  for (const [list, expected] of [[slides, 'complete'], [slides.slice(0, 1), 'truncated'],
+    [[slides[0], { index: 1, url: null }], 'truncated']]) {
+    refs.remember(video_id, { slideCount: 2, slides: list });
+    assert.equal((await ocr.run({ video_id }, ctx)).transcript.completeness, expected);
+  }
+});
+
+test('ASR honors explicit full coverage and caps; sampled frame OCR stays unknown', async () => {
+  const video_id = '7000000000000000001';
+  const refs = createMediaRefs();
+  refs.remember(video_id, { videoUrl: 'https://example.tiktokcdn.com/video' });
+  let completeness;
+  let text = 'The council opened on Monday.';
+  const [asr, ocr] = createLocalMediaProviders({
+    getRefs: refs.get, fetchImpl: async () => new Response('video'),
+    extractMedia: async () => ({ status: 'ok', text, completeness }),
+  });
+  const ctx = { signal: new AbortController().signal };
+  for (completeness of ['complete', 'truncated', 'unknown']) {
+    assert.equal((await asr.run({ video_id }, ctx)).transcript.completeness, completeness);
+  }
+  completeness = 'complete';
+  assert.equal((await ocr.run({ video_id }, ctx)).transcript.completeness, 'unknown');
+  text = 'x'.repeat(20001);
+  assert.equal((await asr.run({ video_id }, ctx)).transcript.completeness, 'truncated');
+});

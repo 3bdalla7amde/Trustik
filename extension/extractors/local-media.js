@@ -116,7 +116,7 @@ export async function readOrderedSlides({ videoId, refs, signal, detect, fetchIm
       const text = raw.trim();
       const limit = MAX_TEXT - chars - (parts.length ? 1 : 0);
       if (text) {
-        if (text.length > limit) truncated = true;
+        if (text.length > limit || result?.completeness === 'truncated') truncated = true;
         const line = text.slice(0, limit);
         if (line) { chars += line.length + (parts.length ? 1 : 0); parts.push(line); }
       }
@@ -129,7 +129,7 @@ export async function readOrderedSlides({ videoId, refs, signal, detect, fetchIm
   }
   if (!parts.length) return { outcome: 'none', reason: 'ocr_no_usable_text' };
   const incomplete = truncated || pages.length !== refs.slideCount || pages.some(p => p.status === 'unavailable');
-  return { outcome: 'ok', transcript: { text: parts.join('\n'), source: 'ocr', language: 'und', completeness: incomplete ? 'truncated' : 'unknown' },
+  return { outcome: 'ok', transcript: { text: parts.join('\n'), source: 'ocr', language: 'und', completeness: incomplete ? 'truncated' : 'complete' },
     payload: { method: 'ordered_original_slides', slide_count: refs.slideCount, pages } };
 }
 
@@ -162,7 +162,8 @@ export function createLocalMediaProviders({ getRefs, transcribe = null,
         const text = result.text.trim();
         return { outcome: 'ok', transcript: { text: text.slice(0, MAX_TEXT), source: 'asr',
           language: /^[A-Za-z0-9-]{1,64}$/.test(result.language || '') ? result.language : 'und',
-          completeness: text.length > MAX_TEXT ? 'truncated' : 'unknown' }, payload: { method: 'local_asr', model: result.model, segments: result.segments } };
+          completeness: text.length > MAX_TEXT || result.completeness === 'truncated' ? 'truncated'
+            : result.completeness === 'complete' ? 'complete' : 'unknown' }, payload: { method: 'local_asr', model: result.model, segments: result.segments } };
       } },
     { id: 'local_ocr', capability: 'transcript', runtime: 'worker', version: '1', maxConcurrent: 1,
       async run(video, ctx) {

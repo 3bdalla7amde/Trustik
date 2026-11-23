@@ -1,6 +1,6 @@
 """Decode media from memory. No raw media is written to disk."""
 from io import BytesIO
-from itertools import islice
+from itertools import chain, islice
 import hashlib
 import json
 import os
@@ -18,7 +18,7 @@ def ocr(data):
         image.verify()
     return subprocess.check_output(
         ['tesseract', 'stdin', 'stdout', '-l', 'ara+eng'], input=data,
-        stderr=subprocess.DEVNULL, timeout=15).decode().strip()[:20000]
+        stderr=subprocess.DEVNULL, timeout=15).decode().strip()
 
 
 def frame_text(container, duration, av):
@@ -64,26 +64,34 @@ def speech_text(container, av):
     audio = container.streams.audio[0]
     chunks = []
     samples = 0
-    for frame in container.decode(audio):
-        for mono in resampler.resample(frame):
-            samples += mono.samples
-            if samples > 180 * 16000:
-                raise ValueError('Audio duration exceeds limit')
-            chunks.append(mono.to_ndarray().ravel())
+    frames = chain(container.decode(audio), [None])  # Flush samples buffered by the resampler.
+    for mono in chain.from_iterable(map(resampler.resample, frames)):
+        samples += mono.samples
+        if samples > 180 * 16000:
+            raise ValueError('Audio duration exceeds limit')
+        chunks.append(mono.to_ndarray().ravel())
     if not chunks:
         return {'text': ''}
     waveform = np.concatenate(chunks).astype(np.float32) / 32768
     whisper = WhisperModel(str(model), device='cpu', compute_type='int8', local_files_only=True)
-    segments, info = whisper.transcribe(waveform, vad_filter=True)
+    segments, info = whisper.transcribe(waveform, vad_filter=False)
+    collected = list(islice(segments, 101))
+    kept = collected[:100]
+    text = ' '.join(seg.text.strip() for seg in kept)
     spans = [{'start_ms': round(seg.start * 1000), 'end_ms': round(seg.end * 1000),
-              'text': seg.text.strip()[:300]} for seg in islice(segments, 100)]
-    return {'text': ' '.join(seg['text'] for seg in spans)[:20000], 'language': info.language,
-            'model': model.name, 'segments': spans}
+              'text': seg.text.strip()[:300]} for seg in kept]
+    complete = len(collected) == len(kept) and len(text) <= 20000
+    return {'text': text[:20000], 'language': info.language,
+            'model': model.name, 'segments': spans,
+            'completeness': 'complete' if complete else 'truncated'}
+
 
 
 def extract(mode, data):
     if mode == 'slide':
-        return {'text': ocr(data), 'model': 'tesseract:ara+eng'}
+        text = ocr(data)
+        return {'text': text[:20000], 'model': 'tesseract:ara+eng',
+                'completeness': 'truncated' if len(text) > 20000 else 'complete'}
     import av
 
     with av.open(BytesIO(data), format='mov', options={'protocol_whitelist': 'pipe'}) as container:
