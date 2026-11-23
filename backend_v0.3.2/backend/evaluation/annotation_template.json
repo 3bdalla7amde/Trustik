@@ -1,0 +1,58 @@
+{
+  "schema_version": "1",
+  "dataset_id": null,
+  "purpose": "independent",
+  "sampling_notes": null,
+  "frozen_at": null,
+  "request_options": {
+    "max_claims": 5,
+    "deadline_ms": 45000
+  },
+  "videos": [
+    {
+      "video_id": null,
+      "transcript": {
+        "text": null,
+        "language": null,
+        "source": null,
+        "completeness": null
+      },
+      "language_group": null,
+      "description": "",
+      "provenance": null,
+      "annotator_id": null,
+      "annotated_at": null,
+      "outputs_seen_before_annotation": null,
+      "main_message": null,
+      "claims_reviewed": false,
+      "claims": [
+        {
+          "claim_id": null,
+          "text": null,
+          "source_quote": null,
+          "span": null,
+          "speaker_id": null,
+          "assertion_status": null,
+          "claim_type": null,
+          "centrality": null,
+          "centrality_reason": null,
+          "time_reference": null,
+          "expected_evidence_stance": null,
+          "evidence_sources": [
+            {
+              "title": null,
+              "url": null,
+              "accessed_on": null,
+              "published_on": null,
+              "stance": null,
+              "excerpt": null
+            }
+          ],
+          "uncertainty_notes": []
+        }
+      ],
+      "expected_verdict": null,
+      "uncertainty_notes": []
+    }
+  ]
+}
