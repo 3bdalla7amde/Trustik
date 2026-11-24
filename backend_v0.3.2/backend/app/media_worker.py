@@ -10,6 +10,10 @@ import sys
 
 from PIL import Image
 
+from .asr_routing import routed_transcription, routing_settings
+
+MODELS_DIR = Path(os.environ.get('TIKTRUST_MODELS_DIR', Path(__file__).resolve().parents[4] / 'models'))
+
 
 def ocr(data):
     with Image.open(BytesIO(data)) as image:
@@ -55,11 +59,14 @@ def frame_text(container, duration, av):
 
 def speech_text(container, av):
     import numpy as np
-    from faster_whisper import WhisperModel
 
-    model = Path(os.environ['TIKTRUST_WHISPER_MODEL'])
-    if not model.is_dir() or not (model / 'tokenizer.json').is_file():
-        raise ValueError('Local model missing')
+    routing = routing_settings(MODELS_DIR)
+    if routing is None:
+        from faster_whisper import WhisperModel
+
+        model = Path(os.environ['TIKTRUST_WHISPER_MODEL'])
+        if not model.is_dir() or not (model / 'tokenizer.json').is_file():
+            raise ValueError('Local model missing')
     resampler = av.AudioResampler(format='s16', layout='mono', rate=16000)
     audio = container.streams.audio[0]
     chunks = []
@@ -73,8 +80,17 @@ def speech_text(container, av):
     if not chunks:
         return {'text': ''}
     waveform = np.concatenate(chunks).astype(np.float32) / 32768
-    whisper = WhisperModel(str(model), device='cpu', compute_type='int8', local_files_only=True)
-    segments, info = whisper.transcribe(waveform, vad_filter=False)
+    routing_metadata = {}
+    if routing is None:
+        whisper = WhisperModel(str(model), device='cpu', compute_type='int8', local_files_only=True)
+        model = model.name
+        segments, info = whisper.transcribe(waveform, vad_filter=False)
+    else:
+        transcription = routed_transcription(waveform, *routing)
+        if transcription is None:
+            return {'status': 'unavailable'}
+        segments, info, routing_metadata = transcription
+        model = routing_metadata['model_dir']
     collected = list(islice(segments, 101))
     kept = collected[:100]
     text = ' '.join(seg.text.strip() for seg in kept)
@@ -82,8 +98,8 @@ def speech_text(container, av):
               'text': seg.text.strip()[:300]} for seg in kept]
     complete = len(collected) == len(kept) and len(text) <= 20000
     return {'text': text[:20000], 'language': info.language,
-            'model': model.name, 'segments': spans,
-            'completeness': 'complete' if complete else 'truncated'}
+            'model': model, 'segments': spans,
+            'completeness': 'complete' if complete else 'truncated', **routing_metadata}
 
 
 
@@ -106,6 +122,9 @@ def extract(mode, data):
 if __name__ == '__main__':
     try:
         result = extract(sys.argv[1], sys.stdin.buffer.read(16 * 1024 * 1024 + 1))
-        sys.stdout.buffer.write(json.dumps({'status': 'ok', **result}, ensure_ascii=False).encode('utf-8'))
+        if result.get('status') == 'unavailable':
+            print('{"status":"unavailable"}')
+        else:
+            sys.stdout.buffer.write(json.dumps({'status': 'ok', **result}, ensure_ascii=False).encode('utf-8'))
     except Exception:
         print('{"status":"unavailable"}')

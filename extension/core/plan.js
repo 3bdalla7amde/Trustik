@@ -92,14 +92,25 @@ function record(ctx, p, art, outcome, reason, started, ended) {
 
 const dashboardStages = { native_captions: 'captions', local_asr: 'asr', local_ocr: 'ocr' };
 
-function dashboardProvider(ctx, id, state) {
+function dashboardProvider(ctx, id, state, note) {
   const stage = dashboardStages[id];
   if (!ctx.hooks.dashboard || !stage) return;
   if (ctx.video.metadata.video_type === 'photo_carousel' && stage !== 'ocr') {
     if (state === 'running' || state === 'na') ctx.hooks.dashboard(stage, 'na');
     return;
   }
-  ctx.hooks.dashboard(stage, state);
+  ctx.hooks.dashboard(stage, state, note);
+}
+
+function asrDashboardNote(transcript) {
+  const { detected_language, language_probability, routed_model, model_dir, routing_fallback, quality_flags } = transcript;
+  if (!['en', 'ar'].includes(routed_model)) return undefined;
+  const language = /^[a-z]{2,3}$/.test(detected_language ?? '') ? detected_language : 'und';
+  const probability = Number.isFinite(language_probability) ? ` ${language_probability.toFixed(2)}` : '';
+  const model = typeof model_dir === 'string' ? model_dir.replace(/[^\w.-]/g, '_').slice(0, 48) : routed_model;
+  const flags = ['detection_failed', 'preprocessor_config_invalid'].filter(flag => quality_flags?.includes(flag));
+  const fallback = ['en_model_unavailable', 'ar_model_unavailable'].includes(routing_fallback) ? routing_fallback : null;
+  return [`${language}${probability}`, `${model} model (${routed_model})`, fallback, ...flags].filter(Boolean).join(', ');
 }
 
 function skipProvider(ctx, p, reason) {
@@ -189,7 +200,7 @@ async function runProvider(ctx, stage, p, parentSignal) {
   dashboardProvider(ctx, p.id, {
     ok: 'done', none: p.id === 'local_ocr' ? 'na' : 'fallback',
     aborted: 'skipped', failed: 'failed', timeout: 'failed',
-  }[outcome] ?? 'na');
+  }[outcome] ?? 'na', newTranscript && p.id === 'local_asr' ? asrDashboardNote(res.transcript) : undefined);
   if (newTranscript) ctx.hooks.transcript(ctx.video);
   else ctx.hooks.update();
   return { outcome };

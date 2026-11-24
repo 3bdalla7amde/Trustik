@@ -190,7 +190,7 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       t: tOf(rec.video_id), signal: controller?.signal,
       allowMedia: () => !adaptive() || current(rec.video_id),
       hooks: { update: () => changed(rec), transcript: () => onTranscript(rec),
-        dashboard: row ? (stage, state) => dashboard.emit(row, stage, state) : undefined },
+        dashboard: row ? (stage, state, note) => dashboard.emit(row, stage, state, note) : undefined },
     };
     return track(
       runQueued(ctx)

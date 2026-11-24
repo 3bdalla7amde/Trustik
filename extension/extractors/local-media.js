@@ -160,10 +160,14 @@ export function createLocalMediaProviders({ getRefs, transcribe = null,
         if (result?.status === 'unavailable') return { outcome: 'none', reason: 'local_asr_unavailable' };
         if (typeof result?.text !== 'string' || !result.text.trim()) return { outcome: 'none', reason: 'no_usable_speech' };
         const text = result.text.trim();
+        const { detected_language, language_probability, routed_model, model_dir, routing_fallback, quality_flags } = result;
+        const routing = routed_model === 'en' || routed_model === 'ar'
+          ? { detected_language, language_probability, routed_model, model_dir, routing_fallback, quality_flags } : {};
         return { outcome: 'ok', transcript: { text: text.slice(0, MAX_TEXT), source: 'asr',
           language: /^[A-Za-z0-9-]{1,64}$/.test(result.language || '') ? result.language : 'und',
           completeness: text.length > MAX_TEXT || result.completeness === 'truncated' ? 'truncated'
-            : result.completeness === 'complete' ? 'complete' : 'unknown' }, payload: { method: 'local_asr', model: result.model, segments: result.segments } };
+            : result.completeness === 'complete' ? 'complete' : 'unknown',
+          ...routing }, payload: { method: 'local_asr', model: result.model, segments: result.segments } };
       } },
     { id: 'local_ocr', capability: 'transcript', runtime: 'worker', version: '1', maxConcurrent: 1,
       async run(video, ctx) {

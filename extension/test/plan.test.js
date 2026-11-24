@@ -77,6 +77,26 @@ test('multimodal plan uses local speech for an empty caption track only when ena
   assert.equal(attempt(video, 'local_ocr').reason, 'earlier_provider_succeeded');
 });
 
+test('ASR keeps routing metadata and emits only a short dashboard note', async () => {
+  const refs = createMediaRefs();
+  const metadata = { detected_language: 'ar', language_probability: 0.93, routed_model: 'ar',
+    model_dir: 'egyptian', routing_fallback: null, quality_flags: ['preprocessor_config_invalid'] };
+  const providers = createLocalMediaProviders({ getRefs: refs.get,
+    transcribe: async () => ({ text: 'private speech', language: 'ar', completeness: 'complete', ...metadata }) });
+  const { ctx, video } = harness(DEFAULT_PLAN, [createNativeCaptions(), ...providers]);
+  refs.remember(video.video_id, { videoUrl: 'https://example.tiktokcdn.com/video' });
+  ctx.getSettings = () => ({ enableMultimodalFallback: true });
+  const events = [];
+  ctx.hooks.dashboard = (...args) => events.push(args);
+
+  await runPlan(ctx);
+  assert.deepEqual(video.transcript, { text: 'private speech', source: 'asr', language: 'ar',
+    completeness: 'complete', ...metadata });
+  assert.deepEqual(events.find(([stage, state]) => stage === 'asr' && state === 'done'),
+    ['asr', 'done', 'ar 0.93, egyptian model (ar), preprocessor_config_invalid']);
+  assert.ok(!JSON.stringify(events).includes('private speech'));
+});
+
 test('multimodal plan falls back to ordered carousel OCR without fetching duplicate or disallowed slides', async () => {
   const first = 'https://example.tiktokcdn.com/slide-a';
   const second = 'https://example.tiktokcdn.com/slide-b';

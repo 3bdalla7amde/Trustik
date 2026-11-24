@@ -17,7 +17,7 @@ async def media_result(mode, source):
             process = await asyncio.create_subprocess_exec(
                 sys.executable, '-m', 'app.media_worker', mode,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL)
+                stderr=None if mode == 'asr' else asyncio.subprocess.DEVNULL)
             output = asyncio.create_task(process.communicate(source))
             try:
                 while not output.done():
