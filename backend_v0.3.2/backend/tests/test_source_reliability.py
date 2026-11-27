@@ -178,7 +178,6 @@ def test_bypass_uses_corroboration_for_reviews_and_keeps_strict_diagnostics():
     ('same-origin', 'same_reviewed_report'),
     ('syndicated', 'shared_syndication_attribution'),
     ('near-copy', 'matching_passages'),
-    ('model-hint', 'same_model_report_hint'),
 ])
 @pytest.mark.parametrize('enabled', [True, False])
 def test_copies_do_not_fill_a_two_source_threshold(case, reason, enabled):
@@ -197,13 +196,24 @@ def test_copies_do_not_fill_a_two_source_threshold(case, reason, enabled):
         'reports': [registered(left, 'a', 'wire-1'), registered(right, 'b', 'wire-1' if case == 'same-origin' else 'wire-2')],
     })
     rows = [evidence(left, 'a', captions[0], origin=1),
-            evidence(right, 'b', captions[1], origin=1 if case == 'model-hint' else 2)]
+            evidence(right, 'b', captions[1], origin=2)]
     result, sources = decide(rows, registry, source_verification_enabled=enabled)
     provenance = [source.source_provenance for source in sources]
     assert result.label == 'inconclusive' and not result.policy_trace.independent_web_threshold_met
     assert provenance[0].independence_group == provenance[1].independence_group
     assert reason in provenance[0].independence_reasons
     assert provenance[0].independence_state == ('reviewed_origin' if case == 'same-origin' else 'conflicting_origins')
+
+
+def test_agreeing_publishers_stay_separate_when_the_model_calls_them_one_origin():
+    rows = [evidence('https://a.example/one', 'a', 'Completely separate first excerpt.', origin=1),
+            evidence('https://b.example/two', 'b', 'A different second report is supplied.', origin=1)]
+    result, sources = decide(rows, SourceRegistry(), source_verification_enabled=False)
+    assert result.label == 'supported' and result.supporting_evidence_ids == ['a', 'b']
+    assert [source.source_provenance.independence_group for source in sources] == [None, None]
+    same_page = [evidence('https://a.example/one', 'a', 'Completely separate first excerpt.'),
+                 evidence('https://a.example/one?utm_source=x', 'b', 'A different second report is supplied.')]
+    assert decide(same_page, SourceRegistry(), source_verification_enabled=False)[0].label == 'inconclusive'
 
 
 def test_tracking_versions_share_a_source_id_and_a_report_group():

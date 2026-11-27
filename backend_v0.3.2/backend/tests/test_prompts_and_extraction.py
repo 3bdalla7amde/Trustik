@@ -48,8 +48,9 @@ async def test_fuzzy_quote_is_kept_and_extra_claims_fill_up_to_max_after_unancho
     assert texts == ['Prevalence rose 20%.', 'Water boils at 100 C at sea level.']
     assert out['claims'][0]['source_quote'] == 'report found  a 20 percent\nincrease'  # real transcript text
     assert out['extraction']['rejected_claims'] == [
-        {'candidate_index': 0, 'reason': 'unresolved_anchor', 'importance': 'central'},
-        {'candidate_index': 2, 'reason': 'invalid_claim_text', 'importance': 'central'},
+        {'candidate_index': 0, 'reason': 'unresolved_anchor', 'importance': 'central',
+         'text': 'Invented claim.', 'detail': 'quote_not_in_transcript'},
+        {'candidate_index': 2, 'reason': 'invalid_claim_text', 'importance': 'central', 'text': None, 'detail': None},
     ]
 
 
@@ -74,23 +75,35 @@ async def test_gemini_request_has_output_cap_and_both_prompts_carry_the_key_rule
     interpret_prompt = interpret_body['contents'][0]['parts'][0]['text']
     for rule in ('character for character', 'most important FIRST', 'NOT CLAIMS', 'untrusted DATA', 'today is 20'):
         assert rule in extract_prompt
-    for rule in ('Use only the supplied evidence', 'insufficient', 'complete original transcript', 'First excerpt.'):
+    for rule in ('Use only the supplied evidence', 'insufficient', 'complete original transcript', HITS[0]['snippet']):
         assert rule in interpret_prompt
     config = extract_body['generationConfig']
-    assert config['maxOutputTokens'] == 8192 and config['responseMimeType'] == 'application/json'
-    assert 'temperature' not in config and 'thinkingConfig' not in config  # opt-in only
+    assert config['maxOutputTokens'] == 16384 and config['responseMimeType'] == 'application/json'
+    assert 'temperature' not in config and 'thinkingConfig' not in config and 'seed' not in config  # opt-in only
     assert 'claim_results' in interpret_body['generationConfig']['responseJsonSchema']['properties']
 
 
 @pytest.mark.asyncio
 async def test_optional_gemini_tuning_is_sent_only_when_configured():
     seen = []
-    app = create_app(cfg('live', gemini_api_key='k', gemini_temperature=0.2, gemini_thinking_level='low'),
+    app = create_app(cfg('live', gemini_api_key='k', gemini_temperature=0.2, gemini_thinking_level='low', gemini_seed=7),
                      transport=httpx.MockTransport(lambda req: (seen.append(json.loads(req.content)),
                                                                  httpx.Response(200, json=response(json.dumps({**EXTRACT, 'content_type': 'non_checkable', 'claims': []}))))[1]))
     await send(app)
     assert seen[0]['generationConfig']['temperature'] == 0.2
     assert seen[0]['generationConfig']['thinkingConfig'] == {'thinkingLevel': 'low'}
+    assert seen[0]['generationConfig']['seed'] == 7
+
+
+def test_extraction_prompt_excludes_belief_and_sweeping_opinion_but_keeps_scripture_attribution():
+    from app.providers import EXTRACT_PROMPT, PROMPT_VERSION
+    assert PROMPT_VERSION == 'p27-2026-11-personal-facts'
+    assert 'personal stories and experiences' in EXTRACT_PROMPT and 'not widely known' in EXTRACT_PROMPT
+    assert 'sweeping' in EXTRACT_PROMPT and 'Faith, theology' in EXTRACT_PROMPT
+    assert 'Torah' in EXTRACT_PROMPT and 'extract that attribution' in EXTRACT_PROMPT
+    assert 'its own source_quote' in EXTRACT_PROMPT
+    import inspect, app.providers as p
+    assert 'non-Arabic scripture always gets an English search_query_alt' in inspect.getsource(p)
 
 
 @pytest.mark.asyncio
@@ -257,7 +270,10 @@ async def test_material_coverage_and_source_chronology(verifiable, covered, cent
 
     def handler(req):
         if req.url.host == 'google.serper.dev':
-            return httpx.Response(200, json={'organic': [{**HITS[0], 'date': '2026-11-17'}, HITS[1]]})
+            return httpx.Response(200, json={'organic': [
+                {**HITS[0], 'date': '2026-11-17', 'snippet': f'The market register reports: {central} {secondary}'},
+                {**HITS[1], 'snippet': f'Trading records confirm: {central} {secondary}'},
+            ]})
         prompt = json.loads(req.content)['contents'][0]['parts'][0]['text']
         if 'claim-extraction stage' in prompt:
             assert 'Do not replace the main claim with an easier-to-search detail' in prompt
@@ -287,6 +303,9 @@ async def test_material_coverage_and_source_chronology(verifiable, covered, cent
     result = valid(await send(app, req))
     assert result['status'] == 'completed'
     assert result['video_assessment']['label'] == expected
+    # Public badge: a peripheral error keeps Trusted; unresolved central claims give no badge.
+    assert result['video_assessment']['badge'] == {'trusted': 'trusted', 'trusted_with_minor_misinformation': 'trusted',
+                                                   'misinformation': 'misinformation'}.get(expected, 'none')
     reason_codes = {reason['code'] for reason in result['video_assessment']['reasons']}
     if expected == 'misinformation':
         assert {'central_claim_contradicted', 'incomplete_coverage'} <= reason_codes
@@ -357,3 +376,61 @@ async def test_reason_codes_and_direct_evidence_gate(text, assertion, match, cod
     assert output['claims'][0]['evidence'][0]['source_verified'] is False
     if expected == 'unverified':
         assert 'incomplete_coverage' in {r['code'] for r in assessed['reasons']}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('conclusion,stance,expected', [
+    ('so every investor should buy it now', 'contradict', 'misleading'),   # stated and contradicted
+    ('investors must buy immediately', 'contradict', 'trusted'),           # not in transcript: inferred, ignored
+    ('so every investor should buy it now', 'support', 'trusted'),
+    (None, 'none', 'trusted'),
+])
+async def test_stated_conclusion_contradicted_is_misleading(conclusion, stance, expected):
+    from tests.test_gemini_only import context_reply, source_assessments
+
+    central = 'The company reached a $5.8 trillion valuation this week.'
+    transcript = f'{central} So every investor should buy it now.'
+    template = EXTRACT['claims'][0]
+    extracted = {'central_message': central, 'content_type': 'factual', 'domains': ['economics'],
+                 'claims': [{**template, 'text': central, 'source_quote': central, 'domain': 'economics',
+                             'search_query': 'company valuation'}]}
+
+    def handler(req):
+        if req.url.host == 'google.serper.dev':
+            return httpx.Response(200, json={'organic': [
+                {**HITS[0], 'date': '2026-11-17', 'snippet': f'The market register reports: {central}'},
+                {**HITS[1], 'snippet': f'Trading records confirm: {central}'},
+            ]})
+        prompt = json.loads(req.content)['contents'][0]['parts'][0]['text']
+        if 'claim-extraction stage' in prompt:
+            return httpx.Response(200, json=response(json.dumps(extracted)))
+        assert 'stated_conclusion' in prompt
+        result = context_reply(prompt, covered=True, stance='support')
+        result.update(stated_conclusion=conclusion, conclusion_stance=stance, conclusion_source_ids=[1])
+        return httpx.Response(200, json=response(json.dumps(result)))
+
+    from datetime import datetime, timezone
+    published_at = int(datetime(2026, 11, 19, tzinfo=timezone.utc).timestamp())
+    req = {**REQ, 'context': {'published_at_unix': published_at}, 'options': {'max_claims': 1},
+           'transcript': {**REQ['transcript'], 'text': transcript}}
+    app = create_app(cfg('live', gemini_api_key='k', serper_api_key='s'), transport=httpx.MockTransport(handler))
+    result = valid(await send(app, req))
+    va = result['video_assessment']
+    assert (va['label'], va['badge']) == (expected, expected)
+    assert ('conclusion_contradicted' in {r['code'] for r in va['reasons']}) == (expected == 'misleading')
+
+
+def test_extraction_prompt_does_not_change_from_day_to_day_for_a_dated_video(monkeypatch):
+    from datetime import datetime
+    import app.providers as providers
+    build = providers.StructuredReasoner._extraction_prompt
+    prompts = []
+    for day in (1, 20):
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, day, tzinfo=tz)
+        monkeypatch.setattr(providers, 'datetime', Clock)
+        prompts.append((build(None, 'Text.', 'en', '', 3, '2026-11-21'), build(None, 'Text.', 'en', '', 3)))
+    assert prompts[0][0] == prompts[1][0] and 'today is 2026-11-21' in prompts[0][0]
+    assert prompts[0][1] != prompts[1][1]  # without a publication date the current day is the only reference

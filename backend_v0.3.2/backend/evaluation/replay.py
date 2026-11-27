@@ -25,7 +25,8 @@ from .runs import WIRE_VERSIONS, _prediction
 
 BACKEND = Path(__file__).resolve().parents[1]
 ROOT = BACKEND.parents[1]
-TRIAL = ROOT / '.files/Video_assesser/New folder/v0.2_trial.json'
+WORKSPACE = ROOT.parent if not (ROOT / 'backend/app/__init__.py').is_file() else ROOT
+TRIAL = WORKSPACE / '.files/Video_assesser/New folder/v0.2_trial.json'
 FIXTURES = BACKEND / 'tests/fixtures'
 CLAIM = 'The council approved the budget on Monday.'
 DIRECTIONAL = {'support', 'contradict'}
@@ -33,7 +34,7 @@ DIRECTIONAL = {'support', 'contradict'}
 
 def load_apps():
     # Each package keeps its own relative imports. Import-time default apps use memory databases.
-    baseline = ROOT / 'backend/app'
+    baseline = WORKSPACE / 'backend/app'
     name = 'tiktrust_original'
     with patch.dict(os.environ, TIKTRUST_MODE='mock', ANALYSIS_DATABASE_PATH=':memory:', TIKTRUST_LOG_PATH='',
                     CHECKING_MODE='baseline', CRAWL_ENABLED='false'):

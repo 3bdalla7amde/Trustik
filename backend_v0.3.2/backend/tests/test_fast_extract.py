@@ -100,8 +100,11 @@ async def test_retrieval_deadline_interrupts_wait_for_cold_fallback_import(monke
         return httpx.Response(200, headers={'content-type': 'text/html'},
                               stream=httpx.ByteStream(ARTICLE.encode()))
 
+    async def in_process_fixture(html, url):
+        return await extract_page(html, url, mode='crawl4ai')
+
     retriever = PageRetriever(CrawlSettings(extractor='crawl4ai'), resolver=resolve,
-                              transport=httpx.MockTransport(web))
+                              transport=httpx.MockTransport(web), extractor=in_process_fixture)
     try:
         started = time.perf_counter()
         result = await retriever.get('https://example.org/a', deadline=started + 0.15, stage_budget=True)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import sys
 from pathlib import Path
@@ -37,6 +38,10 @@ def _parser() -> argparse.ArgumentParser:
     collect.add_argument("--endpoint", required=True, help="base URL of the checker backend")
     collect.add_argument("--out", type=Path, required=True)
     collect.add_argument("--timeout", type=float, help="HTTP timeout in seconds per video")
+    llm = commands.add_parser("llm-only", help="ablation: the same Gemini model alone, no search or policy")
+    llm.add_argument("annotations", type=Path)
+    llm.add_argument("--model", default=os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite"))
+    llm.add_argument("--out", type=Path, required=True)
     align = commands.add_parser("align-template", help="prepare a blank claim alignment file for one run")
     align.add_argument("annotations", type=Path)
     align.add_argument("predictions", type=Path)
@@ -70,6 +75,13 @@ def main(argv=None) -> int:
             with httpx.Client(timeout=timeout) as client:
                 run = capture(dataset, args.checker, args.endpoint, client)
             _json_output(run, args.out)
+        elif args.command == "llm-only":
+            if args.out.exists():
+                raise ValueError("output already exists, choose a new path")
+            from .llm_only import capture_llm_only
+            key = os.getenv("GEMINI_CHECKING_API_KEY") or os.getenv("GEMINI_API_KEY", "")
+            with httpx.Client(timeout=60) as client:
+                _json_output(capture_llm_only(dataset, args.model, key, client), args.out)
         elif args.command == "align-template":
             run = PredictionRun.model_validate(read_json(args.predictions))
             _json_output(alignment_template(dataset, run), args.out)

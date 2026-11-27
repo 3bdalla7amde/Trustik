@@ -273,11 +273,72 @@ async def test_gemini_retries_an_incomplete_http_200_review_without_using_its_pa
 
 
 @pytest.mark.asyncio
+async def test_extraneous_origin_on_background_cannot_break_or_support_review():
+    def add_origin(reply, *_):
+        source = reply['claim_results'][0]['source_assessments'][0]
+        source['origin_group'] = 7
+
+    app, calls = app_with_passages(config(checking_mode='passage'), keys=('minutes', 'monitor'),
+                                   roles=('background', 'supports'), stance='support', change_review=add_origin)
+    output = valid(await send(app, request()))
+    assert output['status'] == 'completed'
+    source = output['claims'][0]['evidence'][0]
+    assert source['role'] == 'background' and source.get('model_origin_group') is None
+    assert output['claims'][0]['assessment']['label'] == 'inconclusive'
+    assert [phase for phase, _ in calls].count('checking') == 1
+
+
+@pytest.mark.asyncio
+async def test_model_reported_source_scope_mismatch_cannot_regain_direct_status():
+    def mismatches(reply, *_):
+        for source in reply['claim_results'][0]['source_assessments']:
+            source['alignment_issues'] = ['population']
+
+    app, _ = app_with_passages(config(checking_mode='passage', policy_mode='model'), keys=('minutes', 'monitor'),
+                               roles=('supports', 'supports'), stance='support', change_review=mismatches)
+    output = valid(await send(app, request()))
+    assert output['status'] == 'completed'
+    assert all(item['role'] == 'uncertain' for item in output['claims'][0]['evidence'])
+    assert all(item['downgrade_reason'] == 'source_alignment_population' for item in output['claims'][0]['evidence'])
+    assert output['claims'][0]['assessment']['label'] == 'inconclusive'
+
+
+@pytest.mark.asyncio
+async def test_checking_cache_rebinds_claim_ids_for_matching_evidence():
+    settings = config(checking_mode='passage', stage_cache_categories=('checking',))
+    app, calls = app_with_passages(settings, keys=('minutes', 'monitor'), roles=('supports', 'supports'),
+                                   stance='support')
+    first = valid(await send(app, request()))
+    second = valid(await send(app, request(video_id='7000000000000000002')))
+    assert [phase for phase, _ in calls].count('checking') == 1
+    assert first['claims'][0]['claim_id'] != second['claims'][0]['claim_id']
+    assert second['video_assessment']['material_claim_ids'] == [second['claims'][0]['claim_id']]
+    assert second['video_assessment']['label'] == 'trusted'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('policy_mode', ['strict', 'model'])
+async def test_correctly_quoted_wrong_percentage_does_not_support_claim(monkeypatch, policy_mode):
+    claim = 'Pull requests increased by ٤٤٪.'
+    for key in ('minutes', 'monitor'):
+        text = f'{key}: pull requests increased by 35.7% in the reported study.'
+        monkeypatch.setitem(FIXTURE, key, {**FIXTURE[key], 'snippet': text, 'quote': text})
+    app, _ = app_with_passages(config(checking_mode='passage', policy_mode=policy_mode),
+                               keys=('minutes', 'monitor'), roles=('supports', 'supports'),
+                               stance='support', claim=synthetic_claim(claim))
+    output = valid(await send(app, request(claim)))
+    assert output['status'] == 'completed'
+    assert all(item['role'] == 'uncertain' for item in output['claims'][0]['evidence'])
+    assert output['claims'][0]['assessment']['label'] == 'inconclusive'
+    assert not output['video_assessment']['policy_trace']['trusted_eligible']
+
+
+@pytest.mark.asyncio
 async def test_passage_checklist_includes_unavailable_pages_and_empty_claims():
     # The live incident included two claims with five sources each and no successfully retrieved pages.
     page_statuses = ('not_selected', 'too_large', 'not_selected', 'too_large', 'not_selected')
     claims = [
-        {'claim_id': name, 'importance': 'central', 'time_reference': None, 'domain': 'other', 'sources': [
+        {'claim_id': name, 'text': CLAIM, 'importance': 'central', 'time_reference': None, 'domain': 'other', 'sources': [
             {'id': number, 'snippet': 'Search context only.', 'document_status': status}
             for number, status in enumerate(statuses, 1)
         ]}
@@ -383,6 +444,20 @@ async def test_extraction_has_its_own_retry_budget(max_attempts, expected_phases
     if expected_status == 'failed':
         assert output['error']['code'] == 'upstream_llm_failed'
         assert not output['error']['retryable']
+
+
+@pytest.mark.asyncio
+async def test_retry_after_beyond_deadline_does_not_start_another_provider_call():
+    def throttled(stage, _):
+        if stage == 'extraction':
+            return httpx.Response(429, headers={'Retry-After': '60'})
+
+    app, calls = app_with_passages(config(checking_mode='passage'), keys=(), roles=(),
+                                   stance='insufficient', intercept=throttled)
+    output = valid(await send(app, request(options={'deadline_ms': 500, 'max_claims': 5})))
+    assert output['status'] == 'failed'
+    assert output['error']['category'] == 'rate_limit'
+    assert [stage for stage, _ in calls] == ['extraction']
 
 
 @pytest.mark.asyncio

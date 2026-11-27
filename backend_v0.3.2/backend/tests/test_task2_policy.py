@@ -15,7 +15,8 @@ async def check(claims, review, *, completeness='complete', failed_query=None, m
         if request.url.host == 'google.serper.dev':
             if failed_query and failed_query in body['q']:
                 return httpx.Response(503)
-            return httpx.Response(200, json={'organic': HITS})
+            hits = [{**hit, 'snippet': hit['snippet'] + ' The council membership register lists 50 members.'} for hit in HITS]
+            return httpx.Response(200, json={'organic': hits})
         prompt = body['contents'][0]['parts'][0]['text']
         data = {**EXTRACT, 'claims': claims} if 'claim-extraction stage' in prompt else review(prompt)
         return httpx.Response(200, json=response(json.dumps(data)))
@@ -245,3 +246,38 @@ async def test_media_badges_require_complete_coverage(source, completeness, stan
     trace = output['video_assessment']['policy_trace']
     assert trace['trusted_eligible'] is trusted
     assert trace['misinformation_eligible'] is misinformation
+
+
+@pytest.mark.asyncio
+async def test_interpretive_central_claim_does_not_block_trusted():
+    claims = [synthetic_claim('The council opened on Monday.'),
+              synthetic_claim('Opening on Monday proves good faith.', claim_type='interpretive')]
+    output = await check(claims, lambda prompt: review_with_stances(prompt, 'support', 'support'))
+    assert output['video_assessment']['label'] == 'trusted'
+    assert output['video_assessment']['material_claim_ids'] == [output['claims'][0]['claim_id']]
+
+
+@pytest.mark.asyncio
+async def test_withheld_badge_names_the_gate_not_unresolved_claims():
+    claims = [synthetic_claim('The council opened on Monday.'),
+              synthetic_claim('Opening on Monday proves good faith.', claim_type='interpretive')]
+    output = await check(claims, lambda prompt: review_with_stances(prompt, 'support', 'contradict'))
+    why = output['video_assessment']['rationale']
+    assert 'could not be resolved' not in why
+    assert 'badge is withheld' in why
+
+
+@pytest.mark.asyncio
+async def test_private_fact_does_not_block_trusted():
+    claims = [synthetic_claim('The council opened on Monday.'),
+              synthetic_claim('I paid 30 pounds for water at my hotel.')]
+
+    def review(prompt):
+        reply = review_with_stances(prompt, 'support', 'insufficient')
+        reply['claim_results'][1]['assertion_type'] = 'personal'
+        return reply
+
+    output = await check(claims, review)
+    assert output['video_assessment']['label'] == 'trusted'
+    assert output['video_assessment']['material_claim_ids'] == [output['claims'][0]['claim_id']]
+    assert any('private or personal fact' in note for note in output['uncertainty_notes'])

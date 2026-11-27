@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date
 from typing import Annotated, Literal
 from pydantic import (BaseModel, ConfigDict, Field, StringConstraints, ValidationError, ValidationInfo,
                       field_validator, model_validator)
@@ -85,6 +86,19 @@ class Span(Strict):
     end_char: int = Field(ge=0, strict=True)
 
 
+class TimeScope(Strict):
+    """When the claim applies, resolved to calendar dates by the claim extractor."""
+    kind: Literal['timeless', 'event', 'ongoing', 'unresolved']
+    start: str | None = None
+    end: str | None = None
+
+
+class SearchPart(Strict):
+    """One separately searchable fact inside a claim. Steers retrieval only; the claim keeps one verdict."""
+    part: Annotated[NonBlank, Field(max_length=300)]
+    search_query: Annotated[NonBlank, Field(max_length=300)]
+
+
 class ClaimDraft(Strict):
     """Provider fields. The backend supplies the identity and resolves the quote to an exact span."""
     model_config = ConfigDict(strict=True)
@@ -95,10 +109,50 @@ class ClaimDraft(Strict):
     importance: Importance
     asserted_evidence: list[Annotated[NonBlank, Field(max_length=300)]] = Field(max_length=5)
     search_query: str
+    search_query_alt: Annotated[NonBlank, Field(max_length=300)] | None = None  # same query, other language
+    search_parts: list[SearchPart] = Field(default_factory=list, max_length=3)  # extra searches, one per fact
     assertion_status: AssertionStatus
     centrality_reason: Annotated[NonBlank, Field(max_length=500)]
     claim_type: ClaimType
     time_reference: Annotated[NonBlank, Field(max_length=300)] | None
+    time_scope: TimeScope | None = None
+
+    @field_validator('search_query_alt', mode='before')
+    @classmethod
+    def tolerate_bad_alt_query(cls, value):
+        # The second query is a bonus: a bad one is dropped and never costs the claim.
+        value = ' '.join(value.split()) if isinstance(value, str) else ''
+        return value if 0 < len(value) <= 300 else None
+
+    @field_validator('search_parts', mode='before')
+    @classmethod
+    def tolerate_bad_parts(cls, value):
+        # Parts are a bonus like the second query: malformed ones are dropped and never cost the claim.
+        parts = []
+        for item in value if isinstance(value, list) else ():
+            if isinstance(item, SearchPart):
+                item = item.model_dump()
+            if not isinstance(item, dict) or not all(isinstance(item.get(k), str) for k in ('part', 'search_query')):
+                continue
+            part, query = ' '.join(item['part'].split()), ' '.join(item['search_query'].split())
+            if 0 < len(part) <= 300 and 0 < len(query) <= 300:
+                parts.append({'part': part, 'search_query': query})
+        return parts[:3]
+
+    @field_validator('time_scope', mode='before')
+    @classmethod
+    def tolerate_bad_time_scope(cls, value):
+        # A malformed time must not discard the claim. Without a scope the spoken phrase is parsed instead.
+        if not isinstance(value, dict) or value.get('kind') not in {'timeless', 'event', 'ongoing', 'unresolved'}:
+            return value if isinstance(value, TimeScope) else None
+        start, end = value.get('start'), value.get('end')
+        try:
+            valid = date.fromisoformat(start or end) <= date.fromisoformat(end or start)
+        except (TypeError, ValueError):
+            valid = False
+        if value['kind'] in {'event', 'ongoing'} and valid:
+            return {'kind': value['kind'], 'start': start or end, 'end': end or start}
+        return {'kind': 'unresolved' if value['kind'] == 'event' else value['kind']}
 
 
 class VisualSignal(Strict):
@@ -134,11 +188,19 @@ class ExtractedClaim(ClaimDraft):
     claim_id: NonBlank
     span: Span
 
+    @property
+    def search_terms(self) -> str:
+        """Every query, for matching pages written in either language or found for one part."""
+        queries = [self.search_query, self.search_query_alt, *(part.search_query for part in self.search_parts)]
+        return ' '.join(query for query in queries if query)
+
 
 class RejectedClaim(Strict):
     candidate_index: int = Field(ge=0)
-    reason: Literal["invalid_claim_text", "unresolved_anchor"]
+    reason: Literal["invalid_claim_text", "unresolved_anchor", "ambiguous_scope"]
     importance: Importance = "secondary"
+    text: str | None = None
+    detail: str | None = None
 
 
 class ExtractionResult(ExtractionDraft):
@@ -195,7 +257,7 @@ class PassageAssessment(Strict):
     qualifications: list[Annotated[NonBlank, Field(max_length=300)]] = Field(max_length=5)
     limitations: list[Annotated[NonBlank, Field(max_length=300)]] = Field(max_length=5)
     quote_found_in_page: bool | None = None
-    quote_normalization: Literal['literal', 'arabic_whitespace_v1'] | None = None
+    quote_normalization: Literal['literal', 'arabic_whitespace_v1', 'near_exact_v1'] | None = None
 
 
 class DocumentRetrieval(Strict):
@@ -205,6 +267,7 @@ class DocumentRetrieval(Strict):
     error_code: str | None = None
     document_id: str | None = None
     final_url: str | None = None
+    primary_reference_url: str | None = None
     published_on: str | None = None
     retrieved_at: str | None = None
     passage: str | None = None
@@ -232,6 +295,11 @@ class EvidenceTiming(Strict):
     source_published_on: str | None = None
     source_reviewed_on: str | None = None
     evidence_retrieved_at: str | None = None
+    accepted: bool | None = None  # whether the source's date lets it count; null in older results
+
+    @property
+    def counts(self) -> bool:
+        return self.accepted if self.accepted is not None else self.status == 'aligned'
 
 
 class SourceProvenance(Strict):
@@ -277,6 +345,7 @@ class Evidence(Strict):
     passage_assessment: PassageAssessment | None = None
     model_origin_group: int | None = Field(default=None, ge=1)
     interpretation_note: str | None = None
+    downgrade_reason: str | None = Field(default=None, max_length=80)  # why the model's support/contradict was withdrawn
     mock: bool = False
 
 class ClaimPolicyTrace(Strict):
@@ -300,6 +369,7 @@ class ClaimPolicyTrace(Strict):
     source_policy_version: str | None = None
     source_verification_enabled: bool | None = None
     policy_mode: str | None = None
+    public_evidence_verified: bool | None = None
     primary_record_ids: list[str] | None = None
     primary_record_threshold_met: bool | None = None
 
@@ -362,7 +432,8 @@ class ServerTimings(Strict):
 
 UncertaintyCode = Literal["insufficient_evidence", "context_mismatch", "time_sensitive", "conflicting_evidence",
                           "incomplete_coverage", "interpretive_disagreement", "non_checkable", "misleading_context"]
-ReasonCode = Literal[UncertaintyCode, "central_claim_supported", "central_claim_contradicted", "secondary_claim_contradicted"]
+ReasonCode = Literal[UncertaintyCode, "central_claim_supported", "central_claim_contradicted", "secondary_claim_contradicted",
+                     "conclusion_contradicted"]
 
 
 class AssessmentReason(Strict):
@@ -395,6 +466,8 @@ class VideoPolicyTrace(Strict):
 class VideoAssessment(Strict):
     label: Literal["trusted", "misinformation", "misleading", "trusted_with_minor_misinformation",
                    "disinformation", "partly_verified", "unverified", "unassessed"]
+    # Public badge: the only verdict the extension shows. Everything else goes in reasons/details.
+    badge: Literal["trusted", "misleading", "misinformation", "none"] = "none"
     rationale: str
     reasons: list[AssessmentReason] = Field(default_factory=list)
     main_message_assessed: bool = False

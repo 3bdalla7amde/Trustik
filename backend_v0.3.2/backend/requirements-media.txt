@@ -1,2 +1,3 @@
 faster-whisper
 Pillow
+easyocr==1.7.2

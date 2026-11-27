@@ -16,9 +16,9 @@ Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 AssertionStatus = Literal["asserted", "quoted", "rejected", "hypothetical", "ambiguous"]
 Centrality = Literal["central", "secondary"]
 EvidenceStance = Literal["supported", "contradicted", "mixed", "inconclusive", "not_assessed"]
-Badge = Literal["trusted", "misinformation"]
+Badge = Literal["trusted", "misleading", "misinformation"]
 ExpectedVerdict = Literal[Badge, "unverified", "unassessed", "unknown"]
-DECISIVE_BADGES = {"trusted", "misinformation"}
+DECISIVE_BADGES = {"trusted", "misleading", "misinformation"}
 
 
 class Record(BaseModel):

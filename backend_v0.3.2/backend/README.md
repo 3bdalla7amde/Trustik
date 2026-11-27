@@ -9,12 +9,21 @@ From the extracted `tiktrust-backend` folder:
 ```powershell
 python -m pip install -r requirements.txt
 if (!(Test-Path .env)) { Copy-Item .env.example .env }
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 To use another local port, change `--port` (for example, `--port 8001`). Enter the matching URL, such as `http://127.0.0.1:8001`, in the extension's **Backend URL** field and click **Connect local backend**. Clicking that button with a blank field uses port 8000. Saving a blank field disables backend analysis.
 
 The default `TIKTRUST_MODE=mock` works without keys or external network. See `http://127.0.0.1:8000/docs` for request formatting and `http://127.0.0.1:8000/health` for selected mode. **Mock outcomes are synthetic and cannot establish accuracy.**
+
+A Gemini call first falls back to a second Gemini model (`GEMINI_FALLBACK_MODEL`; when unset, `gemini-3.1-flash-lite` and `gemini-3.5-flash-lite` back each other up, and a blank value turns this off). Gemini extraction can then fall back to Mistral, Groq, and NVIDIA in that order. Evidence
+checking uses Groq and NVIDIA in order. For each provider, set its `*_FALLBACK_MODEL`
+and matching `*_API_KEY` in the backend `.env`. The example uses `ministral-14b-2512`,
+`openai/gpt-oss-120b`, and `nvidia/nemotron-3.5-bolt-e4b`, respectively.
+Missing keys skip those providers. The chain runs once per stage on a Gemini rate
+limit, eligible server error, timeout, or network failure, within the analysis
+deadline. Fallbacks receive the same stage input as the primary model. Provider
+telemetry records which model handled each call.
 
 For live analysis, edit the existing backend `.env` and keep your Gemini key:
 
@@ -79,7 +88,7 @@ python -m pip install -r requirements-crawl.txt
 python -m scripts.benchmark_crawl --runs 20
 ```
 
-Serper discovers results. The backend ranks eligible pages using matching terms, phrases, numbers, and record cues. Ties can use publisher registry priority when source verification is enabled. The Python default is three URLs per claim and four concurrent reads. The example environment sets two URLs per claim. `CRAWL_STAGE_BUDGET_SECONDS=5` gives all claims one shared retrieval deadline after discovery, capped at five seconds and the remaining analysis time. Lower overrides are supported. `CRAWL_TIMEOUT_SECONDS=5` independently limits each page attempt. The default redirect limit is three. Oversized HTML is processed from its first 512 KiB and marked with `document_retrieval.body_truncated`. Successful canonical URLs are cached for five minutes, and concurrent requests for the same URL share a download.
+Serper discovers results. The backend ranks eligible pages using matching terms, phrases, numbers, and record cues. Ties can use publisher registry priority when source verification is enabled. The Python default is three URLs per claim and four concurrent reads. The example environment sets two URLs per claim. `CRAWL_STAGE_BUDGET_SECONDS=10` gives all claims one shared retrieval deadline after discovery, capped at ten seconds and the remaining analysis time. Lower overrides are supported. `CRAWL_TIMEOUT_SECONDS` (4 in the example environment) independently limits each page attempt, leaving stage time for the fallbacks. The default redirect limit is three. Oversized HTML is processed from its first 512 KiB and marked with `document_retrieval.body_truncated`. Successful canonical URLs are cached for five minutes, and concurrent requests for the same URL share a download.
 
 Social platform results and snippets are excluded in both checking modes, including posts by official accounts. Redirects to listed social domains are stopped before DNS or HTTP to that destination. The published Google Fact Check review path remains available, and publisher webpages remain eligible. Search discovery counts still include excluded social hits. Challenge pages and paywalls are skipped, and JavaScript-only pages, PDFs, compressed responses, and undecodable character sets have distinct retrieval reasons.
 

@@ -36,7 +36,7 @@ class EventLog:
                     target, maxBytes=5 * 1024 * 1024, backupCount=3, encoding='utf-8',
                 )
             except OSError:
-                print('TikTrust could not open its backend log.', file=sys.stderr)
+                print('Trustik could not open its backend log.', file=sys.stderr)
                 return
             self.handlers[target] = handler
             if len(self.handlers) > 32:

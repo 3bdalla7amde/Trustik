@@ -59,8 +59,12 @@ async def test_last_handle_skip_finishes_extraction_without_starting_evidence(tm
     entered = asyncio.Event()
     finish = asyncio.Event()
     original = MockGemini.extract_video
+    original_evidence = MockGemini.evaluate_video
+    extraction_calls = 0
 
     async def extraction(self, *args, **kwargs):
+        nonlocal extraction_calls
+        extraction_calls += 1
         entered.set()
         await finish.wait()
         return await original(self, *args, **kwargs)
@@ -95,6 +99,18 @@ async def test_last_handle_skip_finishes_extraction_without_starting_evidence(tm
         assert saved.status == 'partial'
         assert saved.extraction.claims
         assert all('extraction' in stage.stage_id for stage in saved.pipeline_stages)
+
+        monkeypatch.setattr(MockGemini, 'evaluate_video', original_evidence)
+        resumed = (await client.post('/v1/analyze', json={**REQ, 'request_id': 'revisited_video'}, headers=session)).json()
+        for _ in range(100):
+            result = await client.get('/v1/jobs/' + resumed['job_id'], headers=session)
+            if result.status_code != 202:
+                break
+            await asyncio.sleep(.01)
+        assert result.json()['status'] == 'completed', (result.json().get('pipeline_stages'), result.json().get('uncertainty_notes'))
+        assert result.json()['request_id'] == 'revisited_video'
+        assert extraction_calls == 1
+
 
 @pytest.mark.asyncio
 async def test_local_media_reserves_primary_slot_and_releases_slots(monkeypatch):

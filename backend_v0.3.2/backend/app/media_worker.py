@@ -1,6 +1,7 @@
 """Decode media from memory. No raw media is written to disk."""
 from io import BytesIO
 from itertools import chain, islice
+from functools import cache
 import hashlib
 import json
 import os
@@ -15,14 +16,46 @@ from .asr_routing import routed_transcription, routing_settings
 MODELS_DIR = Path(os.environ.get('TIKTRUST_MODELS_DIR', Path(__file__).resolve().parents[4] / 'models'))
 
 
+def tesseract_text(data):
+    executable = os.getenv('TIKTRUST_TESSERACT')
+    if not executable and os.name == 'nt':
+        installed = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'Tesseract-OCR' / 'tesseract.exe'
+        if installed.is_file():
+            executable = str(installed)
+    return subprocess.check_output(
+        [executable or 'tesseract', 'stdin', 'stdout', '-l', 'ara+eng'], input=data,
+        stderr=subprocess.DEVNULL, timeout=15).decode('utf-8').strip()
+
+
+@cache
+def easyocr_reader():
+    from easyocr import Reader
+
+    weights = str(MODELS_DIR / 'easyocr')
+    return Reader(['ar', 'en'], gpu=False, model_storage_directory=weights,
+                  user_network_directory=weights, download_enabled=False, verbose=False)
+
+
+def easyocr_text(data):
+    return '\n'.join(easyocr_reader().readtext(data, detail=0)).strip()
+
+
 def ocr(data):
     with Image.open(BytesIO(data)) as image:
         if image.format not in ('PNG', 'JPEG') or not 0 < image.width * image.height <= 8_000_000:
             raise ValueError('Unsupported image')
         image.verify()
-    return subprocess.check_output(
-        ['tesseract', 'stdin', 'stdout', '-l', 'ara+eng'], input=data,
-        stderr=subprocess.DEVNULL, timeout=15).decode().strip()
+    try:
+        text = tesseract_text(data)
+    except (OSError, subprocess.SubprocessError):
+        return easyocr_text(data), 'easyocr:arabic+craft'
+    if text:
+        return text, 'tesseract:ara+eng'
+    try:
+        fallback = easyocr_text(data)
+    except (ImportError, OSError, RuntimeError):
+        fallback = ''
+    return (fallback, 'easyocr:arabic+craft') if fallback else (text, 'tesseract:ara+eng')
 
 
 def frame_text(container, duration, av):
@@ -31,6 +64,7 @@ def frame_text(container, duration, av):
         raise ValueError('Unsupported video size')
     seen = set()
     frames = []
+    models = set()
     for fraction in (0.1, 0.35, 0.6, 0.85):
         at = duration * fraction
         container.seek(round(at * av.time_base))
@@ -50,23 +84,38 @@ def frame_text(container, duration, av):
         if digest in seen:
             continue
         seen.add(digest)
-        text = ocr(data)
+        text, model = ocr(data)
+        models.add(model)
         if text and all(entry['text'] != text for entry in frames):
             frames.append({'timestamp_ms': round(frame.time * 1000), 'text': text[:4000]})
     return {'text': '\n'.join(entry['text'] for entry in frames),
-            'model': 'tesseract:ara+eng', 'frames': frames}
+            'model': ', '.join(sorted(models)), 'frames': frames}
+
+
+def load_whisper():
+    from faster_whisper import WhisperModel
+
+    override = os.getenv('TIKTRUST_WHISPER_MODEL')
+    candidates = [Path(override)] if override else [
+        MODELS_DIR / 'whisper-turbo-egy-int8',
+        MODELS_DIR / 'faster-whisper-large-v3-turbo',
+    ]
+    last_error = None
+    for model in candidates:
+        if not all((model / filename).is_file() for filename in ('model.bin', 'tokenizer.json')):
+            continue
+        try:
+            whisper = WhisperModel(str(model), device='cpu', compute_type='int8', local_files_only=True)
+        except (OSError, RuntimeError, ValueError) as error:
+            last_error = error
+            continue
+        return whisper, model.name
+    raise RuntimeError('No usable local Whisper model') from last_error
 
 
 def speech_text(container, av):
     import numpy as np
 
-    routing = routing_settings(MODELS_DIR)
-    if routing is None:
-        from faster_whisper import WhisperModel
-
-        model = Path(os.environ['TIKTRUST_WHISPER_MODEL'])
-        if not model.is_dir() or not (model / 'tokenizer.json').is_file():
-            raise ValueError('Local model missing')
     resampler = av.AudioResampler(format='s16', layout='mono', rate=16000)
     audio = container.streams.audio[0]
     chunks = []
@@ -80,10 +129,10 @@ def speech_text(container, av):
     if not chunks:
         return {'text': ''}
     waveform = np.concatenate(chunks).astype(np.float32) / 32768
+    routing = routing_settings(MODELS_DIR)
     routing_metadata = {}
     if routing is None:
-        whisper = WhisperModel(str(model), device='cpu', compute_type='int8', local_files_only=True)
-        model = model.name
+        whisper, model = load_whisper()
         segments, info = whisper.transcribe(waveform, vad_filter=False)
     else:
         transcription = routed_transcription(waveform, *routing)
@@ -105,8 +154,8 @@ def speech_text(container, av):
 
 def extract(mode, data):
     if mode == 'slide':
-        text = ocr(data)
-        return {'text': text[:20000], 'model': 'tesseract:ara+eng',
+        text, model = ocr(data)
+        return {'text': text[:20000], 'model': model,
                 'completeness': 'truncated' if len(text) > 20000 else 'complete'}
     import av
 
