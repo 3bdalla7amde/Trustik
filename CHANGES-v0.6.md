@@ -52,7 +52,7 @@ Both folders had the same extension. Neither old folder was changed.
 
 Verified: 1,500 stored backend results, replayed through the badge logic, show a badge exactly when the backend
 sent one (232 Trusted, 18 Misinformation, 0 lost). A live run against the v0.6 backend returned real badges.
-Live in Chrome (after a clean reinstall): the user saw badges appear on the page.
+Live in Chrome after a clean reinstall: the owner reported badges working; I did not screenshot it.
 
 ## Other changes
 
