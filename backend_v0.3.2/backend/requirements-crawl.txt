@@ -1,0 +1,5 @@
+# Optional HTML processing for CRAWL_ENABLED. Install after the backend requirements.
+trafilatura>=2.0,<3
+crawl4ai==0.9.6  # fallback extractor only (CRAWL_EXTRACTOR=auto)
+httpcore==1.0.9
+lxml>=5.3,<7

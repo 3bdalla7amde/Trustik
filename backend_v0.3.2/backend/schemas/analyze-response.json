@@ -1,0 +1,2641 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "AssessmentReason": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "enum": [
+            "insufficient_evidence",
+            "context_mismatch",
+            "time_sensitive",
+            "conflicting_evidence",
+            "incomplete_coverage",
+            "interpretive_disagreement",
+            "non_checkable",
+            "central_claim_supported",
+            "central_claim_contradicted",
+            "misleading_context",
+            "secondary_claim_contradicted",
+            "conclusion_contradicted"
+          ],
+          "title": "Code",
+          "type": "string"
+        },
+        "explanation": {
+          "title": "Explanation",
+          "type": "string"
+        },
+        "claim_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Claim Ids",
+          "type": "array"
+        },
+        "evidence_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Evidence Ids",
+          "type": "array"
+        },
+        "direct_match": {
+          "default": false,
+          "title": "Direct Match",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "explanation"
+      ],
+      "title": "AssessmentReason",
+      "type": "object"
+    },
+    "Attempt": {
+      "additionalProperties": false,
+      "properties": {
+        "attempt_id": {
+          "title": "Attempt Id",
+          "type": "string"
+        },
+        "stage_id": {
+          "title": "Stage Id",
+          "type": "string"
+        },
+        "provider": {
+          "title": "Provider",
+          "type": "string"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "attempt_number": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Attempt Number"
+        },
+        "status": {
+          "enum": [
+            "ok",
+            "empty",
+            "failed",
+            "timeout",
+            "skipped"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "duration_ms": {
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "number"
+        },
+        "error_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error Code"
+        },
+        "error_category": {
+          "anyOf": [
+            {
+              "enum": [
+                "validation",
+                "transport",
+                "rate_limit",
+                "provider",
+                "retrieval",
+                "interpretation",
+                "http",
+                "internal"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error Category"
+        },
+        "result_count": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Result Count"
+        },
+        "mock": {
+          "default": false,
+          "title": "Mock",
+          "type": "boolean"
+        },
+        "validation_check": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Validation Check"
+        }
+      },
+      "required": [
+        "attempt_id",
+        "stage_id",
+        "provider",
+        "status",
+        "duration_ms"
+      ],
+      "title": "Attempt",
+      "type": "object"
+    },
+    "CentralityConflict": {
+      "additionalProperties": false,
+      "properties": {
+        "extracted_claim_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Extracted Claim Ids",
+          "type": "array"
+        },
+        "proposed_claim_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Proposed Claim Ids",
+          "type": "array"
+        },
+        "explanation": {
+          "title": "Explanation",
+          "type": "string"
+        }
+      },
+      "required": [
+        "extracted_claim_ids",
+        "proposed_claim_ids",
+        "explanation"
+      ],
+      "title": "CentralityConflict",
+      "type": "object"
+    },
+    "Claim": {
+      "additionalProperties": false,
+      "properties": {
+        "claim_id": {
+          "title": "Claim Id",
+          "type": "string"
+        },
+        "text": {
+          "title": "Text",
+          "type": "string"
+        },
+        "fact_check": {
+          "$ref": "#/$defs/FactCheck"
+        },
+        "domain": {
+          "default": "other",
+          "title": "Domain",
+          "type": "string"
+        },
+        "importance": {
+          "default": "secondary",
+          "enum": [
+            "central",
+            "secondary"
+          ],
+          "title": "Importance",
+          "type": "string"
+        },
+        "source_quote": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Quote"
+        },
+        "span": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Span"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "asserted_evidence": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Asserted Evidence",
+          "type": "array"
+        },
+        "evidence": {
+          "items": {
+            "$ref": "#/$defs/Evidence"
+          },
+          "title": "Evidence",
+          "type": "array"
+        },
+        "assessment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClaimAssessment"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "interpretation_rationale": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Interpretation Rationale"
+        }
+      },
+      "required": [
+        "claim_id",
+        "text",
+        "fact_check"
+      ],
+      "title": "Claim",
+      "type": "object"
+    },
+    "ClaimAssessment": {
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "enum": [
+            "supported",
+            "contradicted",
+            "mixed",
+            "inconclusive",
+            "not_assessed"
+          ],
+          "title": "Label",
+          "type": "string"
+        },
+        "rationale": {
+          "title": "Rationale",
+          "type": "string"
+        },
+        "supporting_evidence_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Supporting Evidence Ids",
+          "type": "array"
+        },
+        "contradicting_evidence_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Contradicting Evidence Ids",
+          "type": "array"
+        },
+        "rule_version": {
+          "default": "gemini-grounded-v0.4",
+          "title": "Rule Version",
+          "type": "string"
+        },
+        "policy_trace": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClaimPolicyTrace"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "label",
+        "rationale"
+      ],
+      "title": "ClaimAssessment",
+      "type": "object"
+    },
+    "ClaimPolicyTrace": {
+      "additionalProperties": false,
+      "properties": {
+        "interpretation_available": {
+          "title": "Interpretation Available",
+          "type": "boolean"
+        },
+        "asserted_in_extraction": {
+          "title": "Asserted In Extraction",
+          "type": "boolean"
+        },
+        "endorsement_confirmed": {
+          "title": "Endorsement Confirmed",
+          "type": "boolean"
+        },
+        "factual_proposition": {
+          "title": "Factual Proposition",
+          "type": "boolean"
+        },
+        "direct_match": {
+          "title": "Direct Match",
+          "type": "boolean"
+        },
+        "structured_stance": {
+          "anyOf": [
+            {
+              "enum": [
+                "support",
+                "contradict",
+                "mixed",
+                "insufficient"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Structured Stance"
+        },
+        "explanation_stance": {
+          "anyOf": [
+            {
+              "enum": [
+                "support",
+                "contradict",
+                "mixed",
+                "insufficient"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Explanation Stance"
+        },
+        "structured_stance_consistent": {
+          "title": "Structured Stance Consistent",
+          "type": "boolean"
+        },
+        "explanation_stance_consistent": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Explanation Stance Consistent"
+        },
+        "direct_support_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Direct Support Ids",
+          "type": "array"
+        },
+        "direct_contradiction_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Direct Contradiction Ids",
+          "type": "array"
+        },
+        "conflicting_direct_evidence": {
+          "title": "Conflicting Direct Evidence",
+          "type": "boolean"
+        },
+        "reputable_review_threshold_met": {
+          "title": "Reputable Review Threshold Met",
+          "type": "boolean"
+        },
+        "independent_web_threshold_met": {
+          "title": "Independent Web Threshold Met",
+          "type": "boolean"
+        },
+        "reputable_review_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Reputable Review Ids",
+          "type": "array"
+        },
+        "independent_web_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Independent Web Ids",
+          "type": "array"
+        },
+        "min_independent_web_sources": {
+          "title": "Min Independent Web Sources",
+          "type": "integer"
+        },
+        "source_policy_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Policy Version"
+        },
+        "source_verification_enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Verification Enabled"
+        },
+        "public_evidence_verified": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Public Evidence Verified"
+        },
+        "policy_mode": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Policy Mode"
+        },
+        "primary_record_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Primary Record Ids"
+        },
+        "primary_record_threshold_met": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Primary Record Threshold Met"
+        }
+      },
+      "required": [
+        "interpretation_available",
+        "asserted_in_extraction",
+        "endorsement_confirmed",
+        "factual_proposition",
+        "direct_match",
+        "structured_stance_consistent",
+        "direct_support_ids",
+        "direct_contradiction_ids",
+        "conflicting_direct_evidence",
+        "reputable_review_threshold_met",
+        "independent_web_threshold_met",
+        "reputable_review_ids",
+        "independent_web_ids",
+        "min_independent_web_sources"
+      ],
+      "title": "ClaimPolicyTrace",
+      "type": "object"
+    },
+    "DatePeriod": {
+      "additionalProperties": false,
+      "properties": {
+        "start": {
+          "title": "Start",
+          "type": "string"
+        },
+        "end": {
+          "title": "End",
+          "type": "string"
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
+      "title": "DatePeriod",
+      "type": "object"
+    },
+    "DocumentRetrieval": {
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "enum": [
+            "retrieved",
+            "not_selected",
+            "unsafe_destination",
+            "timeout",
+            "blocked",
+            "inaccessible",
+            "unsupported_content",
+            "too_large",
+            "extraction_failed",
+            "network_error",
+            "unavailable"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "error_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error Code"
+        },
+        "document_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Document Id"
+        },
+        "final_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Final Url"
+        },
+        "primary_reference_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Primary Reference Url"
+        },
+        "published_on": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Published On"
+        },
+        "retrieved_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retrieved At"
+        },
+        "passage": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Passage"
+        },
+        "cache": {
+          "anyOf": [
+            {
+              "enum": [
+                "fresh",
+                "stored",
+                "coalesced"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache"
+        },
+        "duration_ms": {
+          "default": 0.0,
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "number"
+        },
+        "http_requests": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Http Requests",
+          "type": "integer"
+        },
+        "bytes_received": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Bytes Received",
+          "type": "integer"
+        },
+        "attempted": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Attempted"
+        },
+        "body_truncated": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Body Truncated"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "title": "DocumentRetrieval",
+      "type": "object"
+    },
+    "ErrorInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "title": "Code",
+          "type": "string"
+        },
+        "message": {
+          "title": "Message",
+          "type": "string"
+        },
+        "retryable": {
+          "title": "Retryable",
+          "type": "boolean"
+        },
+        "retry_after_ms": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retry After Ms"
+        },
+        "category": {
+          "anyOf": [
+            {
+              "enum": [
+                "validation",
+                "transport",
+                "rate_limit",
+                "provider",
+                "retrieval",
+                "interpretation",
+                "http",
+                "internal"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Category"
+        },
+        "validation_issues": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ValidationIssue"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Validation Issues"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "retryable"
+      ],
+      "title": "ErrorInfo",
+      "type": "object"
+    },
+    "Evidence": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence_id": {
+          "title": "Evidence Id",
+          "type": "string"
+        },
+        "provider": {
+          "enum": [
+            "google_factcheck",
+            "gemini_grounded_search",
+            "tavily_search",
+            "serper_search"
+          ],
+          "title": "Provider",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "published_review",
+            "grounded_source"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "url": {
+          "title": "Url",
+          "type": "string"
+        },
+        "publisher": {
+          "title": "Publisher",
+          "type": "string"
+        },
+        "quote_or_summary": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Quote Or Summary"
+        },
+        "original_rating": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Original Rating"
+        },
+        "date": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Date"
+        },
+        "source_class": {
+          "default": "unknown",
+          "enum": [
+            "fact_checker",
+            "authoritative",
+            "unknown"
+          ],
+          "title": "Source Class",
+          "type": "string"
+        },
+        "source_verified": {
+          "default": false,
+          "title": "Source Verified",
+          "type": "boolean"
+        },
+        "evidence_checked_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Evidence Checked At"
+        },
+        "retrieval_attempt_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retrieval Attempt Id"
+        },
+        "retrieved_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retrieved At"
+        },
+        "source_provenance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceProvenance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "document_retrieval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DocumentRetrieval"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "search_snippet": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Search Snippet"
+        },
+        "search_query": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Search Query"
+        },
+        "evidence_basis": {
+          "anyOf": [
+            {
+              "enum": [
+                "search_snippet",
+                "retrieved_page",
+                "published_review"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Evidence Basis"
+        },
+        "temporal_assessment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EvidenceTiming"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "relevance": {
+          "anyOf": [
+            {
+              "enum": [
+                "relevant",
+                "partial",
+                "unrelated"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Relevance"
+        },
+        "stance": {
+          "anyOf": [
+            {
+              "enum": [
+                "support",
+                "contradict",
+                "mixed",
+                "unknown"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stance"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "enum": [
+                "support",
+                "contradict",
+                "background",
+                "irrelevant",
+                "uncertain"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Role"
+        },
+        "passage_assessment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PassageAssessment"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "model_origin_group": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model Origin Group"
+        },
+        "interpretation_note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Interpretation Note"
+        },
+        "downgrade_reason": {
+          "anyOf": [
+            {
+              "maxLength": 80,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Downgrade Reason"
+        },
+        "mock": {
+          "default": false,
+          "title": "Mock",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "evidence_id",
+        "provider",
+        "kind",
+        "title",
+        "url",
+        "publisher"
+      ],
+      "title": "Evidence",
+      "type": "object"
+    },
+    "EvidenceRetrievalStats": {
+      "additionalProperties": false,
+      "properties": {
+        "serper_results_found": {
+          "title": "Serper Results Found",
+          "type": "integer"
+        },
+        "snippets_provided": {
+          "title": "Snippets Provided",
+          "type": "integer"
+        },
+        "webpages_attempted": {
+          "title": "Webpages Attempted",
+          "type": "integer"
+        },
+        "webpages_retrieved": {
+          "title": "Webpages Retrieved",
+          "type": "integer"
+        },
+        "retrieval_failures": {
+          "title": "Retrieval Failures",
+          "type": "integer"
+        },
+        "failure_causes": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Failure Causes",
+          "type": "object"
+        },
+        "webpages_skipped_due_to_budget": {
+          "title": "Webpages Skipped Due To Budget",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "serper_results_found",
+        "snippets_provided",
+        "webpages_attempted",
+        "webpages_retrieved",
+        "retrieval_failures",
+        "failure_causes",
+        "webpages_skipped_due_to_budget"
+      ],
+      "title": "EvidenceRetrievalStats",
+      "type": "object"
+    },
+    "EvidenceTiming": {
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "enum": [
+            "aligned",
+            "different_period",
+            "insufficient_precision",
+            "unknown_claim_period",
+            "unknown_event_period"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "claim_period": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DatePeriod"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "event_period": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DatePeriod"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "event_reference": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Event Reference"
+        },
+        "video_published_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Video Published At"
+        },
+        "source_published_on": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Published On"
+        },
+        "source_reviewed_on": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source Reviewed On"
+        },
+        "evidence_retrieved_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Evidence Retrieved At"
+        },
+        "accepted": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "title": "EvidenceTiming",
+      "type": "object"
+    },
+    "ExtractedClaim": {
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "maxLength": 500,
+          "pattern": "\\S",
+          "title": "Text",
+          "type": "string"
+        },
+        "source_quote": {
+          "pattern": "\\S",
+          "title": "Source Quote",
+          "type": "string"
+        },
+        "domain": {
+          "maxLength": 60,
+          "pattern": "\\S",
+          "title": "Domain",
+          "type": "string"
+        },
+        "importance": {
+          "enum": [
+            "central",
+            "secondary"
+          ],
+          "title": "Importance",
+          "type": "string"
+        },
+        "asserted_evidence": {
+          "items": {
+            "maxLength": 300,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "maxItems": 5,
+          "title": "Asserted Evidence",
+          "type": "array"
+        },
+        "search_query": {
+          "maxLength": 300,
+          "pattern": "\\S",
+          "title": "Search Query",
+          "type": "string"
+        },
+        "search_query_alt": {
+          "anyOf": [
+            {
+              "maxLength": 300,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Search Query Alt"
+        },
+        "search_parts": {
+          "items": {
+            "$ref": "#/$defs/SearchPart"
+          },
+          "maxItems": 3,
+          "title": "Search Parts",
+          "type": "array"
+        },
+        "assertion_status": {
+          "enum": [
+            "asserted",
+            "quoted",
+            "rejected",
+            "hypothetical",
+            "ambiguous"
+          ],
+          "title": "Assertion Status",
+          "type": "string"
+        },
+        "centrality_reason": {
+          "maxLength": 500,
+          "pattern": "\\S",
+          "title": "Centrality Reason",
+          "type": "string"
+        },
+        "claim_type": {
+          "enum": [
+            "factual",
+            "attribution",
+            "interpretive",
+            "other"
+          ],
+          "title": "Claim Type",
+          "type": "string"
+        },
+        "time_reference": {
+          "anyOf": [
+            {
+              "maxLength": 300,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Time Reference"
+        },
+        "claim_id": {
+          "pattern": "\\S",
+          "title": "Claim Id",
+          "type": "string"
+        },
+        "span": {
+          "$ref": "#/$defs/Span"
+        },
+        "time_scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimeScope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "text",
+        "source_quote",
+        "domain",
+        "importance",
+        "asserted_evidence",
+        "search_query",
+        "assertion_status",
+        "centrality_reason",
+        "claim_type",
+        "time_reference",
+        "claim_id",
+        "span"
+      ],
+      "title": "ExtractedClaim",
+      "type": "object"
+    },
+    "ExtractionResult": {
+      "additionalProperties": false,
+      "properties": {
+        "central_message": {
+          "maxLength": 800,
+          "pattern": "\\S",
+          "title": "Central Message",
+          "type": "string"
+        },
+        "content_type": {
+          "enum": [
+            "factual",
+            "interpretive",
+            "mixed",
+            "non_checkable"
+          ],
+          "title": "Content Type",
+          "type": "string"
+        },
+        "domains": {
+          "items": {
+            "maxLength": 60,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "title": "Domains",
+          "type": "array"
+        },
+        "claims": {
+          "items": {
+            "$ref": "#/$defs/ExtractedClaim"
+          },
+          "maxItems": 20,
+          "title": "Claims",
+          "type": "array"
+        },
+        "schema_version": {
+          "const": "1",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "video_id": {
+          "pattern": "^[0-9]{8,}$",
+          "title": "Video Id",
+          "type": "string"
+        },
+        "transcript_completeness": {
+          "enum": [
+            "complete",
+            "truncated",
+            "unknown"
+          ],
+          "title": "Transcript Completeness",
+          "type": "string"
+        },
+        "rejected_claims": {
+          "items": {
+            "$ref": "#/$defs/RejectedClaim"
+          },
+          "title": "Rejected Claims",
+          "type": "array"
+        },
+        "visual_context": {
+          "$ref": "#/$defs/VisualRequest"
+        }
+      },
+      "required": [
+        "central_message",
+        "content_type",
+        "domains",
+        "claims",
+        "schema_version",
+        "video_id",
+        "transcript_completeness",
+        "rejected_claims"
+      ],
+      "title": "ExtractionResult",
+      "type": "object"
+    },
+    "FactCheck": {
+      "additionalProperties": false,
+      "properties": {
+        "state": {
+          "enum": [
+            "reviews_found",
+            "no_matching_review_found",
+            "lookup_failed",
+            "not_attempted"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "reviews": {
+          "items": {
+            "$ref": "#/$defs/FactCheckReview"
+          },
+          "title": "Reviews",
+          "type": "array"
+        },
+        "query_used": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Query Used"
+        },
+        "error_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error Code"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "title": "FactCheck",
+      "type": "object"
+    },
+    "FactCheckReview": {
+      "additionalProperties": false,
+      "properties": {
+        "review_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Review Id"
+        },
+        "publisher": {
+          "title": "Publisher",
+          "type": "string"
+        },
+        "url": {
+          "title": "Url",
+          "type": "string"
+        },
+        "textual_rating": {
+          "title": "Textual Rating",
+          "type": "string"
+        },
+        "publisher_site": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Publisher Site"
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Title"
+        },
+        "claim_reviewed": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Claim Reviewed"
+        },
+        "review_date": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Review Date"
+        },
+        "language": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Language"
+        }
+      },
+      "required": [
+        "publisher",
+        "url",
+        "textual_rating"
+      ],
+      "title": "FactCheckReview",
+      "type": "object"
+    },
+    "PassageAssessment": {
+      "additionalProperties": false,
+      "properties": {
+        "stance": {
+          "enum": [
+            "supports",
+            "contradicts",
+            "background",
+            "irrelevant",
+            "uncertain"
+          ],
+          "title": "Stance",
+          "type": "string"
+        },
+        "quote": {
+          "anyOf": [
+            {
+              "maxLength": 2000,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Quote"
+        },
+        "scope": {
+          "maxLength": 500,
+          "pattern": "\\S",
+          "title": "Scope",
+          "type": "string"
+        },
+        "qualifications": {
+          "items": {
+            "maxLength": 300,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "maxItems": 5,
+          "title": "Qualifications",
+          "type": "array"
+        },
+        "limitations": {
+          "items": {
+            "maxLength": 300,
+            "pattern": "\\S",
+            "type": "string"
+          },
+          "maxItems": 5,
+          "title": "Limitations",
+          "type": "array"
+        },
+        "quote_found_in_page": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Quote Found In Page"
+        },
+        "quote_normalization": {
+          "anyOf": [
+            {
+              "enum": [
+                "literal",
+                "arabic_whitespace_v1",
+                "near_exact_v1"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Quote Normalization"
+        }
+      },
+      "required": [
+        "stance",
+        "quote",
+        "scope",
+        "qualifications",
+        "limitations"
+      ],
+      "title": "PassageAssessment",
+      "type": "object"
+    },
+    "RejectedClaim": {
+      "additionalProperties": false,
+      "properties": {
+        "candidate_index": {
+          "minimum": 0,
+          "title": "Candidate Index",
+          "type": "integer"
+        },
+        "reason": {
+          "enum": [
+            "invalid_claim_text",
+            "unresolved_anchor",
+            "ambiguous_scope"
+          ],
+          "title": "Reason",
+          "type": "string"
+        },
+        "importance": {
+          "default": "secondary",
+          "enum": [
+            "central",
+            "secondary"
+          ],
+          "title": "Importance",
+          "type": "string"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "detail": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "candidate_index",
+        "reason"
+      ],
+      "title": "RejectedClaim",
+      "type": "object"
+    },
+    "ServerTimings": {
+      "additionalProperties": false,
+      "properties": {
+        "total_ms": {
+          "minimum": 0,
+          "title": "Total Ms",
+          "type": "number"
+        },
+        "document_retrieval_ms": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Document Retrieval Ms"
+        },
+        "evidence_retrieval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EvidenceRetrievalStats"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "claim_extraction_ms": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Claim Extraction Ms"
+        },
+        "fact_check_ms": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fact Check Ms"
+        },
+        "evidence_interpretation_ms": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Evidence Interpretation Ms"
+        },
+        "grounded_search_ms": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Grounded Search Ms"
+        },
+        "assessment_ms": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Assessment Ms"
+        },
+        "lookups": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Lookups",
+          "type": "array"
+        }
+      },
+      "required": [
+        "total_ms"
+      ],
+      "title": "ServerTimings",
+      "type": "object"
+    },
+    "SourceProvenance": {
+      "additionalProperties": false,
+      "properties": {
+        "source_id": {
+          "title": "Source Id",
+          "type": "string"
+        },
+        "canonical_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Canonical Url"
+        },
+        "publisher_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Publisher Id"
+        },
+        "tier": {
+          "enum": [
+            "tier_1",
+            "tier_2",
+            "unverified"
+          ],
+          "title": "Tier",
+          "type": "string"
+        },
+        "authentication_rule": {
+          "enum": [
+            "allowlisted_https_host",
+            "registered_primary_url",
+            "untrusted_publisher",
+            "unregistered_source",
+            "invalid_url"
+          ],
+          "title": "Authentication Rule",
+          "type": "string"
+        },
+        "primary_acceptance_rule": {
+          "anyOf": [
+            {
+              "enum": [
+                "registered_official_record",
+                "registered_originating_publication"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Primary Acceptance Rule"
+        },
+        "primary_claim_match": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Primary Claim Match"
+        },
+        "verification_reference": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Verification Reference"
+        },
+        "registered_publication_date": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Registered Publication Date"
+        },
+        "independence_state": {
+          "default": "unknown",
+          "enum": [
+            "reviewed_origin",
+            "shared_unverified",
+            "conflicting_origins",
+            "unknown"
+          ],
+          "title": "Independence State",
+          "type": "string"
+        },
+        "independence_group": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Independence Group"
+        },
+        "independence_reasons": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Independence Reasons",
+          "type": "array"
+        }
+      },
+      "required": [
+        "source_id",
+        "tier",
+        "authentication_rule"
+      ],
+      "title": "SourceProvenance",
+      "type": "object"
+    },
+    "Span": {
+      "additionalProperties": false,
+      "properties": {
+        "start_char": {
+          "minimum": 0,
+          "title": "Start Char",
+          "type": "integer"
+        },
+        "end_char": {
+          "minimum": 0,
+          "title": "End Char",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start_char",
+        "end_char"
+      ],
+      "title": "Span",
+      "type": "object"
+    },
+    "ValidationIssue": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "title": "Path",
+          "type": "array"
+        },
+        "type": {
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "type"
+      ],
+      "title": "ValidationIssue",
+      "type": "object"
+    },
+    "VideoAssessment": {
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "enum": [
+            "trusted",
+            "misinformation",
+            "misleading",
+            "trusted_with_minor_misinformation",
+            "disinformation",
+            "partly_verified",
+            "unverified",
+            "unassessed"
+          ],
+          "title": "Label",
+          "type": "string"
+        },
+        "badge": {
+          "default": "none",
+          "enum": [
+            "trusted",
+            "misleading",
+            "misinformation",
+            "none"
+          ],
+          "title": "Badge",
+          "type": "string"
+        },
+        "rationale": {
+          "title": "Rationale",
+          "type": "string"
+        },
+        "reasons": {
+          "items": {
+            "$ref": "#/$defs/AssessmentReason"
+          },
+          "title": "Reasons",
+          "type": "array"
+        },
+        "main_message_assessed": {
+          "default": false,
+          "title": "Main Message Assessed",
+          "type": "boolean"
+        },
+        "evidence_checked_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Evidence Checked At"
+        },
+        "material_claim_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Material Claim Ids",
+          "type": "array"
+        },
+        "assessed_claim_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Assessed Claim Ids",
+          "type": "array"
+        },
+        "limitations": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Limitations",
+          "type": "array"
+        },
+        "coverage": {
+          "default": 0.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Coverage",
+          "type": "number"
+        },
+        "rule_version": {
+          "default": "gemini-grounded-v0.4",
+          "title": "Rule Version",
+          "type": "string"
+        },
+        "policy_trace": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VideoPolicyTrace"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "label",
+        "rationale"
+      ],
+      "title": "VideoAssessment",
+      "type": "object"
+    },
+    "VideoPolicyTrace": {
+      "additionalProperties": false,
+      "properties": {
+        "real_analysis": {
+          "title": "Real Analysis",
+          "type": "boolean"
+        },
+        "analysis_completed": {
+          "title": "Analysis Completed",
+          "type": "boolean"
+        },
+        "analysis_usable": {
+          "title": "Analysis Usable",
+          "type": "boolean"
+        },
+        "interpretation_available": {
+          "title": "Interpretation Available",
+          "type": "boolean"
+        },
+        "transcript_complete": {
+          "title": "Transcript Complete",
+          "type": "boolean"
+        },
+        "main_message_verifiable": {
+          "title": "Main Message Verifiable",
+          "type": "boolean"
+        },
+        "main_message_coverage_reported": {
+          "title": "Main Message Coverage Reported",
+          "type": "boolean"
+        },
+        "centrality_agrees": {
+          "title": "Centrality Agrees",
+          "type": "boolean"
+        },
+        "extraction_candidates_valid": {
+          "title": "Extraction Candidates Valid",
+          "type": "boolean"
+        },
+        "checkable_central_claims_present": {
+          "title": "Checkable Central Claims Present",
+          "type": "boolean"
+        },
+        "all_central_claims_supported": {
+          "title": "All Central Claims Supported",
+          "type": "boolean"
+        },
+        "supported_central_claim_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Supported Central Claim Ids",
+          "type": "array"
+        },
+        "contradicted_central_claim_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Contradicted Central Claim Ids",
+          "type": "array"
+        },
+        "unresolved_central_claim_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Unresolved Central Claim Ids",
+          "type": "array"
+        },
+        "trusted_eligible": {
+          "title": "Trusted Eligible",
+          "type": "boolean"
+        },
+        "misinformation_eligible": {
+          "title": "Misinformation Eligible",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "real_analysis",
+        "analysis_completed",
+        "analysis_usable",
+        "interpretation_available",
+        "transcript_complete",
+        "main_message_verifiable",
+        "main_message_coverage_reported",
+        "centrality_agrees",
+        "extraction_candidates_valid",
+        "checkable_central_claims_present",
+        "all_central_claims_supported",
+        "supported_central_claim_ids",
+        "contradicted_central_claim_ids",
+        "unresolved_central_claim_ids",
+        "trusted_eligible",
+        "misinformation_eligible"
+      ],
+      "title": "VideoPolicyTrace",
+      "type": "object"
+    },
+    "VisualRequest": {
+      "type": "object",
+      "properties": {
+        "needs_visual_context": {
+          "type": "boolean"
+        },
+        "visual_reason": {
+          "anyOf": [
+            {
+              "enum": [
+                "references_graph",
+                "references_on_screen_text",
+                "caption_insufficient",
+                "visual_claim_possible"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "visual_targets": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "keyframes",
+              "ocr_slides",
+              "ocr_frames"
+            ]
+          }
+        },
+        "claim_extraction_version": {
+          "const": "visual-1"
+        }
+      },
+      "required": [
+        "needs_visual_context",
+        "visual_reason",
+        "visual_targets",
+        "claim_extraction_version"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "needs_visual_context": {
+                "const": false
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "visual_reason": {
+                "type": "null"
+              },
+              "visual_targets": {
+                "maxItems": 0
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "visual_reason": {
+                "type": "string"
+              },
+              "visual_targets": {
+                "minItems": 1,
+                "maxItems": 3
+              }
+            }
+          }
+        }
+      ]
+    },
+    "TimeScope": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "timeless",
+            "event",
+            "ongoing",
+            "unresolved"
+          ],
+          "type": "string"
+        },
+        "start": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "end": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "TimeScope",
+      "type": "object"
+    },
+    "SearchPart": {
+      "additionalProperties": false,
+      "description": "One separately searchable fact inside a claim. Steers retrieval only; the claim keeps one verdict.",
+      "properties": {
+        "part": {
+          "maxLength": 300,
+          "pattern": "\\S",
+          "type": "string",
+          "title": "Part"
+        },
+        "search_query": {
+          "maxLength": 300,
+          "pattern": "\\S",
+          "type": "string",
+          "title": "Search Query"
+        }
+      },
+      "required": [
+        "part",
+        "search_query"
+      ],
+      "title": "SearchPart",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "contract_version": {
+      "title": "Contract Version",
+      "type": "string"
+    },
+    "request_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Request Id"
+    },
+    "video_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Video Id"
+    },
+    "status": {
+      "enum": [
+        "completed",
+        "no_checkable_claims",
+        "partial",
+        "failed"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "claims": {
+      "items": {
+        "$ref": "#/$defs/Claim"
+      },
+      "title": "Claims",
+      "type": "array"
+    },
+    "server_timings": {
+      "$ref": "#/$defs/ServerTimings"
+    },
+    "uncertainty_notes": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Uncertainty Notes",
+      "type": "array"
+    },
+    "models": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "title": "Models",
+      "type": "object"
+    },
+    "telemetry": {
+      "additionalProperties": true,
+      "title": "Telemetry",
+      "type": "object"
+    },
+    "error": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ErrorInfo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "analysis_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Analysis Id"
+    },
+    "video_assessment": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/VideoAssessment"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "pipeline_stages": {
+      "items": {
+        "$ref": "#/$defs/Attempt"
+      },
+      "title": "Pipeline Stages",
+      "type": "array"
+    },
+    "mock": {
+      "default": false,
+      "title": "Mock",
+      "type": "boolean"
+    },
+    "extraction": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ExtractionResult"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "centrality_conflict": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CentralityConflict"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    }
+  },
+  "required": [
+    "contract_version",
+    "request_id",
+    "video_id",
+    "status",
+    "server_timings"
+  ],
+  "title": "AnalyzeResponse",
+  "type": "object"
+}

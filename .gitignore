@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+.pytest_cache/
+.venv/
+node_modules/
+/models
+/backend_v0.3.2/backend/data/
+*.sqlite3
+*.sqlite3-*
+/backend_v0.3.2/backend/evaluation/regression_video_ids.json

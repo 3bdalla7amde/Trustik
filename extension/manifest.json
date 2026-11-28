@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "Trustik",
+  "version": "0.4.0",
+  "description": "Assess factual claims in the active TikTok feed with traceable sources, analysis history, and performance measurements.",
+  "permissions": ["storage", "unlimitedStorage", "downloads", "alarms"],
+  "host_permissions": [
+    "https://*.tiktok.com/*",
+    "https://*.tiktokcdn.com/*",
+    "https://*.tiktokcdn-us.com/*",
+    "https://*.tiktokv.com/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "content_scripts": [
+    {
+      "matches": ["https://www.tiktok.com/*", "https://tiktok.com/*"],
+      "js": ["capture/feed-core.js", "capture/hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://www.tiktok.com/*", "https://tiktok.com/*"],
+      "js": ["capture/bridge.js", "ui/assessment-copy.js", "ui/panel.js", "reliability-banner/placement.js", "reliability-banner/banner.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "action": { "default_title": "Trustik", "default_popup": "debug/toolbar.html" }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "tiktrust-ext",
+  "private": true,
+  "version": "0.4.0",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}
