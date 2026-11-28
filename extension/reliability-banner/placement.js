@@ -46,6 +46,11 @@
   }
 
   function owner(description, origin, covers) {
+    // v0.6: the feed hook tags the list-item container, which can sit ABOVE the nearest <article>.
+    // closest(cardSelector) stops at the article, so look for the tagged ancestor first.
+    const tagged = description.closest?.('[data-tiktrust-video-id]');
+    const taggedId = tagged?.getAttribute?.('data-tiktrust-video-id');
+    if (/^\d{8,}$/.test(taggedId ?? '') && tagged.querySelectorAll(descriptions).length === 1) return taggedId;
     const card = description.closest(cardSelector);
     if (!card) return null;
     const declared = card.getAttribute?.('data-tiktrust-video-id');
@@ -75,7 +80,9 @@
     if (analysis && analysis.video_id !== videoId) return null;
     if (record.status === 'no_checkable_claims' || analysis?.status === 'no_checkable_claims') return null;
     const strictBadges = record.v04 === true;
-    if (strictBadges && analysis?.status !== 'completed') return null;
+    // v0.6: a partial analysis can still carry the backend's warning badge (the backend policy issues
+    // Misinformation/Misleading for completed OR partial runs). Trusted still requires 'completed' below.
+    if (strictBadges && !['completed', 'partial'].includes(analysis?.status)) return null;
     const copy = globalThis.TikTrustAssessmentCopy;
     const neutral = text => strictBadges ? null : ({ color: 'neutral', text });
     if (!analysis) {
@@ -103,8 +110,12 @@
       return !strictBadges || !proof || proof.public_evidence_verified === true ||
         (proof.public_evidence_verified == null && proof.policy_mode !== 'model' && proof.source_verification_enabled !== false);
     };
-    const missingVisual = record.visual_coverage?.material_missing ||
-      analysis.extraction?.visual_context?.needs_visual_context;
+    // v0.6: the extension's visual_coverage flag is set when a progress update asks for visual context
+    // and is never cleared, so a later re-analysis that no longer needs visuals stayed hidden forever.
+    // The current analysis's own extraction decides when it reports visual context.
+    const visualContext = analysis.extraction?.visual_context;
+    const missingVisual = visualContext ? visualContext.needs_visual_context === true
+      : record.visual_coverage?.material_missing === true;
     // v0.5: the backend's public badge decides; older responses fall back to the label.
     const badge = assessment.badge ?? ({ trusted: 'trusted', misinformation: 'misinformation' }[assessment.label] ?? 'none');
     // When the backend sends a badge, its code-owned verdict policy has already applied every gate

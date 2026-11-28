@@ -286,3 +286,40 @@ test('v0.5 badge field drives Trusted, Misleading and Misinformation', () => {
   assert.deepEqual([misinfo.color, misinfo.text], ['red', 'Misinformation detected']);
   assert.equal(display(base('none', 'partly_verified', 'supported'), a), null);
 });
+test('v0.6: a description inside a tagged container resolves even when an inner article is the nearest card', () => {
+  const container = { getAttribute: name => name === 'data-tiktrust-video-id' ? a : null,
+    querySelectorAll: () => [{}] };
+  const article = { getAttribute: () => null, querySelectorAll: selector => selector.startsWith('a[') ? [] : [{}] };
+  const desc = { closest: selector => selector === '[data-tiktrust-video-id]' ? container : article };
+  assert.equal(owner(desc, origin), a);
+  // A tagged ancestor that holds several descriptions is a feed wrapper, not one video's card.
+  container.querySelectorAll = () => [{}, {}];
+  assert.equal(owner(desc, origin), null);
+});
+
+test('v0.6: a partial analysis shows the backend warning badge but never Trusted', () => {
+  const record = (badge, label, status) => ({ video_id: a, v04: true, analysis: {
+    video_id: a, status,
+    claims: [{ claim_id: 'central', text: 'Central claim', assessment: { label: badge === 'trusted' ? 'supported' : 'contradicted' } }],
+    video_assessment: { label, badge, rationale: 'r', material_claim_ids: ['central'], reasons: [],
+      policy_trace: { trusted_eligible: badge === 'trusted', misinformation_eligible: badge !== 'trusted' } },
+  } });
+  assert.equal(display(record('misinformation', 'misinformation', 'partial'), a)?.text, 'Misinformation detected');
+  assert.equal(display(record('trusted', 'trusted', 'partial'), a), null);
+  assert.equal(display(record('none', 'unverified', 'partial'), a), null);
+  assert.equal(display(record('misinformation', 'misinformation', 'failed'), a), null);
+});
+
+test('v0.6: a stale visual-coverage flag does not hide a Trusted badge the current analysis earned', () => {
+  const record = { video_id: a, v04: true, visual_coverage: { status: 'text_extracted', material_missing: true }, analysis: {
+    video_id: a, status: 'completed', extraction: { visual_context: { needs_visual_context: false } },
+    claims: [{ claim_id: 'central', text: 'Central claim', assessment: { label: 'supported' } }],
+    video_assessment: { label: 'trusted', badge: 'trusted', rationale: 'r', material_claim_ids: ['central'], reasons: [],
+      main_message_assessed: true, policy_trace: { trusted_eligible: true } },
+  } };
+  assert.equal(display(record, a)?.text, 'Trusted');
+  record.analysis.extraction.visual_context.needs_visual_context = true;
+  assert.equal(display(record, a), null);
+  delete record.analysis.extraction;
+  assert.equal(display(record, a), null); // no extraction info: fall back to the extension flag
+});
