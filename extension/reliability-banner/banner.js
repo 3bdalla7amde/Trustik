@@ -1,5 +1,8 @@
 (() => {
   const { descriptions, owner, display, createCoverIndex, currentVideo, placementFor } = globalThis.TikTrustBannerPlacement;
+  // v0.6: a visible build stamp, so anyone can check in DevTools which badge code Chrome is running
+  // (an extension reload that did not take effect looks exactly like a bug otherwise).
+  document.documentElement?.setAttribute?.('data-trustik-banner-build', '0.6.0-player-owner');
   const covers = createCoverIndex();
   const mounted = new Map();
   const cache = new Map();
