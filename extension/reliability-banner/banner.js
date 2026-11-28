@@ -215,6 +215,8 @@
         continue;
       }
       if (record.target?.closest?.('[data-tiktrust-banner]')) continue;
+      // v0.6: the shared "anchoring" caption layer is reused across videos; TikTok swaps its text in place.
+      if (record.target?.closest?.(descriptions)) return schedule();
       for (const node of record.removedNodes || []) {
         if (node.nodeType === 1 && (node.matches?.(descriptions) || node.querySelector?.(descriptions))) return schedule();
       }
@@ -227,6 +229,9 @@
     childList: true, subtree: true, attributes: true, attributeFilter: ['href', 'data-e2e', 'src', 'srcset', 'data-tiktrust-video-id'],
   });
   addEventListener('load', schedule, true);
+  // v0.6: with one shared caption layer, a swipe changes which video owns it without adding a caption,
+  // so re-check when playback changes the active video (each swipe starts the next player).
+  addEventListener('play', schedule, true);
   addEventListener('message', event => {
     if (event.source !== window || event.origin !== location.origin) return;
     if (event.data?.__tiktrust !== 'FEED_BATCH' || event.data.v !== 1 || !Array.isArray(event.data.items)) return;

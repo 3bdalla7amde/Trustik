@@ -52,7 +52,7 @@
     const taggedId = tagged?.getAttribute?.('data-tiktrust-video-id');
     if (/^\d{8,}$/.test(taggedId ?? '') && tagged.querySelectorAll(descriptions).length === 1) return taggedId;
     const card = description.closest(cardSelector);
-    if (!card) return null;
+    if (!card) return sharedOwner(description, covers);
     const declared = card.getAttribute?.('data-tiktrust-video-id');
     if (/^\d{8,}$/.test(declared ?? '')) return declared;
     if (card.querySelectorAll(descriptions).length !== 1) return null;
@@ -65,6 +65,26 @@
     if (!covers) return null;
     const images = card.querySelectorAll('[data-e2e="feed-video"] img[data-fmp]');
     return covers.match(Array.from(images, image => image.currentSrc || image.getAttribute('src')));
+  }
+
+  // v0.6: TikTok's "anchoring" feed layout (seen live on 28 Nov 2026) renders ONE caption layer
+  // (data-e2e="anchoring-chrome-host") over the active card instead of a caption inside each card.
+  // That caption belongs to the video being played. During a swipe the layer can still show the
+  // previous caption, so the active card's cover text must appear in it; otherwise no owner (no badge).
+  const sharedLayer = '[data-e2e="anchoring-chrome-host"], [data-e2e="anchoring-description-layer"]';
+  function sharedOwner(description, covers) {
+    if (!description.closest?.(sharedLayer)) return null;
+    const doc = description.ownerDocument;
+    const win = doc?.defaultView;
+    if (!doc || !win) return null;
+    const current = currentVideo(doc, win.location.href, win.innerHeight, covers);
+    if (!/^\d{8,}$/.test(current?.id ?? '')) return null;
+    const card = doc.querySelector(`[id^="xgwrapper-"][id$="-${current.id}"]`)?.closest?.(cardSelector)
+      ?? doc.querySelector(`[data-tiktrust-video-id="${current.id}"]`);
+    const squash = text => (text ?? '').replace(/\s+/g, '');
+    const cover = squash(card?.querySelector?.('img[alt]')?.getAttribute('alt')).slice(0, 20);
+    if (cover.length >= 6 && !squash(description.textContent).includes(cover)) return null;
+    return current.id;
   }
 
   function placementFor(anchor) {

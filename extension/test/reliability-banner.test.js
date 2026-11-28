@@ -323,3 +323,31 @@ test('v0.6: a stale visual-coverage flag does not hide a Trusted badge the curre
   delete record.analysis.extraction;
   assert.equal(display(record, a), null); // no extraction info: fall back to the extension flag
 });
+test('v0.6: the shared anchoring caption belongs to the playing card only when its cover text matches', () => {
+  const caption = 'كلنا بنخاف فلوسنا تخلص في أي لحظة، ونفلس. لكن انت تقدر تحمي نفسك';
+  const card = (id, playing, top, alt) => {
+    const wrapper = { id: `xgwrapper-0-${id}`, closest: () => self };
+    const player = { paused: !playing, ended: false, closest: selector => selector.startsWith('[id^="xgwrapper-"]') ? wrapper : null,
+      getBoundingClientRect: () => ({ top, bottom: top + 615, height: 615 }) };
+    const self = { player, wrapper, getAttribute: () => null,
+      querySelector: selector => selector === 'video' ? player : selector === 'img[alt]' ? { getAttribute: () => alt } : null };
+    return self;
+  };
+  const first = card(a, true, 16, 'كلنا بنخاف فلوسنا تخلص في أي لحظة، ونفلس');
+  const second = card(b, false, 631, "What's a greater achievement?");
+  const win = { location: { href: origin + '/foryou' }, innerHeight: 647 };
+  const doc = { defaultView: win,
+    querySelectorAll: () => [first, second],
+    querySelector: selector => [first, second].find(c => selector.includes(c.wrapper.id.split('-').pop()))?.wrapper ?? null };
+  const desc = { ownerDocument: doc, textContent: caption,
+    closest: selector => selector.includes('anchoring') ? {} : null };
+  assert.equal(owner(desc, origin), a);
+  // Mid-swipe: the second video plays but the layer still shows the first caption, so nobody owns it.
+  first.player.paused = true;
+  second.player.paused = false;
+  assert.equal(owner(desc, origin), null);
+  desc.textContent = "What's a greater achievement? #fyp";
+  assert.equal(owner(desc, origin), b);
+  // A caption outside both a card and the shared layer stays unowned.
+  assert.equal(owner({ ...desc, closest: () => null }, origin), null);
+});
