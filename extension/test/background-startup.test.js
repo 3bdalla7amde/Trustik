@@ -249,3 +249,28 @@ test('the pipeline history resets with the video list and shows re-delivered vid
     delete globalThis.chrome;
   }
 });
+
+test('v0.6: a fresh install points analysis at the local backend once; a cleared URL stays cleared', async () => {
+  const { FakeStorage } = await import('./_helpers.js');
+  const run = async (storage, tag) => {
+    let listener;
+    globalThis.chrome = {
+      storage: { local: storage },
+      runtime: { getManifest: () => ({ version: '0.6.0' }), sendMessage() {},
+        onMessage: { addListener(value) { listener = value; } } },
+    };
+    try {
+      await import('../background.js?' + tag);
+      return (await new Promise(resolve => listener({ type: 'GET_SETTINGS', v: 1 }, {}, resolve))).settings.backendUrl;
+    } finally {
+      delete globalThis.chrome;
+    }
+  };
+  const fresh = new FakeStorage();
+  assert.equal(await run(fresh, 'demo-fresh'), 'http://127.0.0.1:8000');
+  assert.equal(fresh.data.v06_backend_default_applied, true);
+  const cleared = new FakeStorage();
+  cleared.data.settings = { backendUrl: '' };
+  cleared.data.v06_backend_default_applied = true;
+  assert.equal(await run(cleared, 'demo-cleared'), '');
+});

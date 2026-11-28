@@ -260,10 +260,27 @@ chrome.alarms?.onAlarm.addListener(alarm => {
 });
 chrome.runtime.onStartup?.addListener(() => { startup ??= start(); });
 
+// v0.6: a freshly loaded extension has an empty backend URL, which silently disables analysis
+// (videos stop at "transcript ready", so no badge can ever appear). Once per install, point an
+// empty URL at the local backend that Start-TikTrust.ps1 runs. A URL the user clears later stays cleared.
+const DEMO_BACKEND_URL = 'http://127.0.0.1:8000';
+const DEMO_DEFAULT_FLAG = 'v06_backend_default_applied';
+async function applyDemoBackendDefault() {
+  try {
+    const saved = await storage.get(DEMO_DEFAULT_FLAG);
+    if (saved?.[DEMO_DEFAULT_FLAG]) return;
+    if (!settings.get().backendUrl) await settings.set({ backendUrl: DEMO_BACKEND_URL });
+    await storage.set({ [DEMO_DEFAULT_FLAG]: true });
+  } catch (error) {
+    console.warn('Trustik could not apply the local backend default', error);
+  }
+}
+
 async function start() {
   let step = 'loading settings';
   try {
     await settings.load();
+    await applyDemoBackendDefault();
     if (dashboardStorage) {
       try {
         const saved = await dashboardStorage.get(dashboardStorageKey);
