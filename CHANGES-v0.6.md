@@ -41,21 +41,30 @@ Both folders had the same extension. Neither old folder was changed.
    its single player (`xgwrapper-0-<id>`), if the card's cover text appears in its caption. Live check on
    `7691348194915077384` (Trusted): both captions on the page resolved to their correct video IDs.
 
+## First videos missing from the extension
+
+8. **The first 3 For You videos were never captured.** Live on 28 Nov, TikTok no longer sends
+   `webapp.recommend`. The first videos are embedded in the page as `webapp.updated-items` (3 items, matching cards
+   0–2 in order), and the first `/api/recommend/item_list/` response starts at video 4. The extension read only the
+   old key, so videos 1–3 never reached it, and the card-reading fallback also failed on the new layout. Fixed: on
+   For You routes, `initialForYouItems()` falls back to `webapp.updated-items`. Live check: all 3 embedded videos
+   parsed in feed order (positions 0–2) with their caption tracks.
+
 Verified: 1,500 stored backend results, replayed through the badge logic, show a badge exactly when the backend
 sent one (232 Trusted, 18 Misinformation, 0 lost). A live run against the v0.6 backend returned real badges.
-**Not verified:** the live TikTok DOM. TikTok does not render in Claude's built-in browser.
+Live in Chrome (after a clean reinstall): the user saw badges appear on the page.
 
 ## Other changes
 
 - The manifest has a fixed `key`, so the extension ID is always `gakjpikepfhnphmmolmnhnfafoahimkl`, from any folder.
   `TIKTRUST_EXTENSION_ORIGIN` in the backend `.env` is set to match, so **Backend settings** works without editing.
 - Extension version: 0.6.0.
-- Six new extension tests cover the fixes above.
+- Seven new extension tests cover the fixes above.
 
 ## Tests (28 Nov)
 
 - Backend: 694 passed (`.venv\Scripts\python.exe -m pytest -q`), with no backend code changes.
-- Extension: 148 passed (`node --test test/*.test.js`), 142 old and 6 new.
+- Extension: 149 passed (`node --test test/*.test.js`), 142 old and 7 new.
 
 ## Live check (28 Nov, v0.6 backend, 3 test-set videos)
 

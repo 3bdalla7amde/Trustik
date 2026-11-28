@@ -81,3 +81,15 @@ test('bridge repeats readiness for a late main-world hook after session initiali
   announce();
   assert.equal(messages.filter(message => message.__tiktrust === 'BRIDGE_READY').length, 2);
 });
+
+test('v0.6: the first For You videos embedded as webapp.updated-items are captured in feed order', () => {
+  const { initialForYouItems, extractPrimaryList } = globalThis.TTFeedCore;
+  const ids = ['7684180106167913730', '7709500629428866337', '7688009306343492865'];
+  const scope = { 'webapp.app-context': {}, 'webapp.updated-items': ids.map(id => ({ id, desc: 'synthetic' })) };
+  assert.deepEqual(extractPrimaryList(initialForYouItems('__UNIVERSAL_DATA_FOR_REHYDRATION__', { __DEFAULT_SCOPE__: scope })).map(item => item.id), ids);
+  // webapp.recommend still wins when TikTok sends it; an empty or missing list means nothing embedded.
+  assert.deepEqual(extractPrimaryList(initialForYouItems('__UNIVERSAL_DATA_FOR_REHYDRATION__',
+    { __DEFAULT_SCOPE__: { ...scope, 'webapp.recommend': { itemList: [{ id: ids[2] }] } } })).map(item => item.id), [ids[2]]);
+  assert.equal(initialForYouItems('__UNIVERSAL_DATA_FOR_REHYDRATION__', { __DEFAULT_SCOPE__: { 'webapp.updated-items': [] } }), null);
+  assert.equal(initialForYouItems('__UNIVERSAL_DATA_FOR_REHYDRATION__', { __DEFAULT_SCOPE__: {} }), null);
+});

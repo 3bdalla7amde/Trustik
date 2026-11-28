@@ -134,7 +134,14 @@
 
   function initialForYouItems(scriptId, payload) {
     if (scriptId === '__UNIVERSAL_DATA_FOR_REHYDRATION__') {
-      return payload?.__DEFAULT_SCOPE__?.['webapp.recommend'] ?? null;
+      const scope = payload?.__DEFAULT_SCOPE__;
+      if (scope?.['webapp.recommend']) return scope['webapp.recommend'];
+      // v0.6: TikTok (live, 28 Nov 2026) no longer sends webapp.recommend. The first For You videos
+      // (cards 0..n-1, in feed order) are embedded as webapp.updated-items, and the first
+      // /api/recommend/item_list/ response starts at the next video, so without this they were never captured.
+      // Only read on For You routes (hook.js checks the route), where this list is the feed's head.
+      const updated = scope?.['webapp.updated-items'];
+      return Array.isArray(updated) && updated.length ? { itemList: updated } : null;
     }
     if (scriptId === 'SIGI_STATE') {
       const ids = payload?.ItemList?.recommend?.list;
