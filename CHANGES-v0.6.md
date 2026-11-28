@@ -29,12 +29,17 @@ Both folders had the same extension. Neither old folder was changed.
    Live result on 3 videos: the owner matched the playing video and its caption every time, and the badge spot is
    the caption container (`DivMediaCardDescriptionContainer`). Not yet seen: a badge drawn with the extension loaded.
 
-6. **A fresh install never analyzed anything.** The new install has a new extension ID, so it starts with empty
-   storage, and an empty `backendUrl` silently disables analysis: videos stop at "transcript ready". Live on 28 Nov
-   the backend got 0 analysis requests while the extension was capturing feed batches. Fixed: on its first start,
-   v0.6 sets an empty backend URL to `http://127.0.0.1:8000`, once. A URL the user clears later stays cleared.
-   Verified by running the real `background.js` in Node with a real TikTok item and the live backend: captions were
-   fetched, `/v1/analyze` was sent and a result came back. Before the fix the same fresh-install run sent nothing.
+6. **Safeguard: a fresh install starts with no backend URL.** The new extension ID means empty storage, and an
+   empty `backendUrl` silently disables analysis. On its first start, v0.6 now sets an empty URL to
+   `http://127.0.0.1:8000`, once; a URL the user clears later stays cleared. Verified by running the real
+   `background.js` in Node as a fresh install with a real TikTok item: `/v1/analyze` was sent and a result came back.
+   Correction: this was **not** the live cause. I first read "0 analysis requests" from `data/backend.jsonl`, but
+   that log had stopped recording; the database shows 61 extension analyses from 00:58 UTC, 11 of them Trusted.
+7. **Live cause on video pages: cards had no usable video ID.** On 28 Nov each card (`article#one-column-item-N`)
+   held its own caption but had no `/video/` link and no hook tag, so `owner()` returned nothing, even though the
+   side panel already showed "Evidence supports the main transcript claims". Fixed: a card is owned by the video in
+   its single player (`xgwrapper-0-<id>`), if the card's cover text appears in its caption. Live check on
+   `7691348194915077384` (Trusted): both captions on the page resolved to their correct video IDs.
 
 Verified: 1,500 stored backend results, replayed through the badge logic, show a badge exactly when the backend
 sent one (232 Trusted, 18 Misinformation, 0 lost). A live run against the v0.6 backend returned real badges.
@@ -45,12 +50,12 @@ sent one (232 Trusted, 18 Misinformation, 0 lost). A live run against the v0.6 b
 - The manifest has a fixed `key`, so the extension ID is always `gakjpikepfhnphmmolmnhnfafoahimkl`, from any folder.
   `TIKTRUST_EXTENSION_ORIGIN` in the backend `.env` is set to match, so **Backend settings** works without editing.
 - Extension version: 0.6.0.
-- Five new extension tests cover the fixes above.
+- Six new extension tests cover the fixes above.
 
 ## Tests (28 Nov)
 
 - Backend: 694 passed (`.venv\Scripts\python.exe -m pytest -q`), with no backend code changes.
-- Extension: 147 passed (`node --test test/*.test.js`), 142 old and 5 new.
+- Extension: 148 passed (`node --test test/*.test.js`), 142 old and 6 new.
 
 ## Live check (28 Nov, v0.6 backend, 3 test-set videos)
 

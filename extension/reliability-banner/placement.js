@@ -62,6 +62,15 @@
       if (id) ids.add(id);
     }
     if (ids.size) return ids.size === 1 ? ids.values().next().value : null;
+    // v0.6: TikTok's current cards (live, 28 Nov 2026) carry no /video/ link and are not tagged by the
+    // hook, but each holds its own player whose wrapper id ends in the video ID. Use it when the card
+    // has exactly one player and the card's cover text appears in its caption.
+    const players = new Set();
+    for (const wrapper of card.querySelectorAll('[id^="xgwrapper-"]')) {
+      const id = wrapper.id?.match(/^xgwrapper-\d+-(\d{8,})$/)?.[1];
+      if (id) players.add(id);
+    }
+    if (players.size === 1 && coverMatches(card, description)) return players.values().next().value;
     if (!covers) return null;
     const images = card.querySelectorAll('[data-e2e="feed-video"] img[data-fmp]');
     return covers.match(Array.from(images, image => image.currentSrc || image.getAttribute('src')));
@@ -81,10 +90,15 @@
     if (!/^\d{8,}$/.test(current?.id ?? '')) return null;
     const card = doc.querySelector(`[id^="xgwrapper-"][id$="-${current.id}"]`)?.closest?.(cardSelector)
       ?? doc.querySelector(`[data-tiktrust-video-id="${current.id}"]`);
+    return coverMatches(card, description) ? current.id : null;
+  }
+
+  // The card's cover alt text is the start of its caption. A mismatch means the caption and the
+  // player belong to different videos (e.g. mid-swipe), so no owner is safer than a wrong one.
+  function coverMatches(card, description) {
     const squash = text => (text ?? '').replace(/\s+/g, '');
-    const cover = squash(card?.querySelector?.('img[alt]')?.getAttribute('alt')).slice(0, 20);
-    if (cover.length >= 6 && !squash(description.textContent).includes(cover)) return null;
-    return current.id;
+    const cover = squash(card?.querySelector?.('img[alt]')?.getAttribute?.('alt')).slice(0, 20);
+    return cover.length < 6 || squash(description.textContent).includes(cover);
   }
 
   function placementFor(anchor) {

@@ -351,3 +351,15 @@ test('v0.6: the shared anchoring caption belongs to the playing card only when i
   // A caption outside both a card and the shared layer stays unowned.
   assert.equal(owner({ ...desc, closest: () => null }, origin), null);
 });
+
+test('v0.6: an untagged, linkless card is owned by its own player when the cover text matches', () => {
+  const makeCard = (players, alt) => ({ getAttribute: () => null,
+    querySelectorAll: selector => selector.startsWith('[id^="xgwrapper-"]') ? players.map(id => ({ id: `xgwrapper-0-${id}` }))
+      : selector.startsWith('a[') ? [] : [{}],
+    querySelector: selector => selector === 'img[alt]' ? { getAttribute: () => alt } : null });
+  const desc = (card, text) => ({ textContent: text, closest: selector => selector.includes('tiktrust') ? null : card });
+  const caption = 'ايام تسيب نفسك تعتاد القبح ! #fyp';
+  assert.equal(owner(desc(makeCard([a], 'ايام تسيب نفسك تعتاد القبح ! '), caption), origin), a);
+  assert.equal(owner(desc(makeCard([a, b], 'ايام تسيب نفسك تعتاد القبح ! '), caption), origin), null);
+  assert.equal(owner(desc(makeCard([a], 'A completely different caption'), caption), origin), null);
+});
