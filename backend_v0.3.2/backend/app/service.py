@@ -689,8 +689,12 @@ class Analyzer:
                         hit_url = canonical_source_url(hit.url) or hit.url
                         if hit_url in seen_urls:
                             # Keep the search excerpt on the published-review row for this URL.
-                            index = next(pos for pos, source in enumerate(sources)
-                                         if (canonical_source_url(source['url']) or source['url']) == hit_url)
+                            index = next((pos for pos, source in enumerate(sources)
+                                          if (canonical_source_url(source['url']) or source['url']) == hit_url), None)
+                            if index is None:
+                                # v0.6: ranking already dropped this URL from the claim's sources; a later search
+                                # (the second look) finding it again used to crash the analysis (StopIteration).
+                                continue
                             sources[index]['search_snippet'] = hit.snippet
                             cl.evidence[index].search_snippet = hit.snippet
                             cl.evidence[index].search_query = used_query
@@ -745,6 +749,11 @@ class Analyzer:
                     bare = ' '.join(word for word in (alt or query).split() if not quantities(word))
                     again = (follow_up if follow_up and follow_up.casefold() not in searched
                              else bare if bare and bare.casefold() not in searched else ' '.join(item.text.split())[:285])
+                    if again.casefold() in searched:
+                        # v0.6: every earlier wording was already searched (typical when the checker sided with the
+                        # claim and so gave no follow-up query), so look for the primary source instead.
+                        again = (revised_query + (' المصدر الرسمي' if self.language_route == 'ar'
+                                                  else ' official publication'))[:300]
                     if again.casefold() in searched or until - time.perf_counter() < 4:
                         return 0
                     more, attempt, _ = await run_stage(
@@ -758,8 +767,11 @@ class Analyzer:
                     for source, evidence in zip(sources[first_new:], cl.evidence[first_new:], strict=True):
                         source['search_snippet'] = source.pop('snippet', '')
                         evidence.document_retrieval = DocumentRetrieval(status='not_selected', error_code='rank_or_claim_cap')
-                    return await open_more_pages(self.page_retriever, sources, cl.evidence, item, until,
-                                                 interested=interested)
+                    opened = await open_more_pages(self.page_retriever, sources, cl.evidence, item, until,
+                                                   interested=interested)
+                    # v0.6: new search results are worth a re-check even when their pages block downloads
+                    # (snippet_allowed mode can use quote-verified excerpts).
+                    return opened or max(0, len(sources) - first_new)
 
                 second_looks[cl.claim_id] = second_look
                 if (not sources and hits is not None and (not alt or alt_hits is not None)
@@ -874,12 +886,27 @@ class Analyzer:
         )
         if (combined and self.settings.crawl.second_look_enabled and self.page_retriever
                 and deadline - time.perf_counter() > 10):
+            # v0.6: main claims the checker adds decide the badge too, so they get the same second look.
+            checker_central = set(combined[0].central_claim_ids) - {
+                item.claim_id for item in extracted if item.importance == 'central'}
+            needed = required_sources(self.settings.min_independent_web_sources,
+                                      strictness=self.settings.strictness, high_risk=high_risk)
+
+            def wants_second_look(review):
+                stance = review.interpretation.stance
+                if stance in {'support', 'contradict'} and review.direct:
+                    # v0.6: "insufficient web" also means the checker took a side but too few independent
+                    # sources back it for the policy's source count, so look for more.
+                    origins = {source.origin_group if source.origin_group is not None else f'source:{source.source_id}'
+                               for source in review.sources if source.role == stance}
+                    return len(origins) < needed
+                return not review.core_supported
+
             unsettled = [cl for cl, item in zip(claims, extracted, strict=True)
-                         if item.claim_id in main_ids and item.assertion_status == 'asserted'
+                         if (item.claim_id in main_ids or item.claim_id in checker_central)
+                         and item.assertion_status == 'asserted'
                          and cl.claim_id in second_looks and cl.claim_id in combined[1]
-                         and not (combined[1][cl.claim_id].interpretation.stance in {'support', 'contradict'}
-                                  and combined[1][cl.claim_id].direct)
-                         and not combined[1][cl.claim_id].core_supported]
+                         and wants_second_look(combined[1][cl.claim_id])]
             if unsettled:
                 saved = {cl.claim_id: ([dict(source) for source in claim_sources[cl.claim_id]], list(cl.evidence))
                          for cl in unsettled}
@@ -942,7 +969,8 @@ class Analyzer:
             if set(context_evaluation.central_claim_ids) != set(central_ids):
                 centrality_conflict = CentralityConflict(
                     extracted_claim_ids=list(central_ids), proposed_claim_ids=list(context_evaluation.central_claim_ids),
-                    explanation=('Checking proposed a different central claim set. Assessment used the extracted central claims.'),
+                    explanation=('Checking proposed a different central claim set. The badge requires both sets to hold: '
+                                 'a contradicted claim from either set is a warning, and Trusted needs all of them supported.'),
                 )
                 notes.append(centrality_conflict.explanation)
             checked_at = datetime.now(timezone.utc).isoformat()

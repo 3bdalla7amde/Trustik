@@ -246,6 +246,16 @@ def assess_video(claims: list[Claim], status: str, *, transcript_complete: bool,
     # Central claims past the cap never block a badge by being unconfirmed, but a contradicted one still counts.
     refuted = {claim.claim_id for claim in claims if claim.assessment and claim.assessment.label == 'contradicted'}
     material_ids = [claim_id for claim_id in all_central if claim_id in main_ids or claim_id in refuted]
+    # v0.6 owner decision (2026-11-28): when the checker names other main claims, check those too. A claim the
+    # checker ADDS (extraction rated it secondary) joins the badge set: a contradicted one can give Misinformation,
+    # and Trusted needs it supported. Extracted central claims past MAIN_CLAIM_CAP keep the cap's rule even when the
+    # checker repeats them. Only asserted factual claims count; opinions and private facts stay out as before.
+    if context and extraction:
+        eligible = {item.claim_id for item in extraction.claims if item.assertion_status == 'asserted'
+                    and getattr(item, 'claim_type', 'factual') in FACTUAL_TYPES}
+        material_ids += [claim_id for claim_id in context.central_claim_ids
+                         if claim_id in eligible and claim_id not in all_central
+                         and claim_id not in material_ids and claim_id not in private_claim_ids]
     central_ids = set(material_ids)
     material = [claim for claim in claims if claim.claim_id in central_ids]
     checkable = [claim for claim in material if claim.assessment and claim.assessment.policy_trace

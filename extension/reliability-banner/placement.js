@@ -114,6 +114,12 @@
     if (analysis && analysis.video_id !== videoId) return null;
     if (record.status === 'no_checkable_claims' || analysis?.status === 'no_checkable_claims') return null;
     const strictBadges = record.v04 === true;
+    // v0.6: a failed analysis says why on the video (grey, never a verdict colour) instead of showing nothing.
+    if (strictBadges && analysis?.status === 'failed' && !analysis.mock && analysis.error?.code !== 'visit_skipped') {
+      const copy = globalThis.TikTrustAssessmentCopy;
+      const retry = record.auto_retry?.at && !record.auto_retry.exhausted ? ' Retrying automatically.' : '';
+      return { color: 'neutral', text: `Not checked: ${copy.errorReason(analysis.error)}${retry}` };
+    }
     // v0.6: a partial analysis can still carry the backend's warning badge (the backend policy issues
     // Misinformation/Misleading for completed OR partial runs). Trusted still requires 'completed' below.
     if (strictBadges && !['completed', 'partial'].includes(analysis?.status)) return null;

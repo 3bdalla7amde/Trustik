@@ -117,6 +117,7 @@ async def test_synthetic_malformed_claim_fields_are_rejected_before_search(chang
 
 @pytest.mark.asyncio
 async def test_synthetic_exchange_rate_review_cannot_demote_the_extracted_central_claim():
+    # v0.6: the checker's pick is added to the badge set; it never replaces the extracted central claim.
     central = 'The exchange rate reached fifty Egyptian pounds yesterday.'
     secondary = 'The bank opened a branch.'
 
@@ -143,18 +144,18 @@ async def test_synthetic_exchange_rate_review_cannot_demote_the_extracted_centra
     assert extracted['time_reference'] == 'yesterday'
     assert output['centrality_conflict']['extracted_claim_ids'] == [first['claim_id']]
     assert output['centrality_conflict']['proposed_claim_ids'] == [second['claim_id']]
-    assert output['video_assessment']['material_claim_ids'] == [first['claim_id']]
-    assert output['video_assessment']['label'] == 'unverified'
+    assert output['video_assessment']['material_claim_ids'] == [first['claim_id'], second['claim_id']]
+    assert output['video_assessment']['badge'] == 'none'  # the unconfirmed extracted central claim still blocks Trusted
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('extra,covered,badge', [
     ('support', True, 'trusted'),
-    ('insufficient', True, 'trusted'),     # the checker copied a secondary claim into its central list
-    ('contradict', True, 'none'),
-    ('insufficient', False, 'none'),       # it says the main message was not covered
+    ('insufficient', True, 'none'),           # v0.6 (owner 2026-11-28): the added claim must be supported too
+    ('contradict', True, 'misinformation'),   # v0.6: a contradicted claim the checker adds is a warning
+    ('insufficient', False, 'none'),          # it says the main message was not covered
 ])
-async def test_extracted_central_claims_decide_when_the_checker_adds_one(extra, covered, badge):
+async def test_a_main_claim_the_checker_adds_also_decides_the_badge(extra, covered, badge):
     central = REQ['transcript']['text']
     secondary = 'The bank opened a branch.'
 
@@ -173,7 +174,7 @@ async def test_extracted_central_claims_decide_when_the_checker_adds_one(extra, 
         synthetic_claim(central), synthetic_claim(secondary, importance='secondary', centrality_reason='An aside.'),
     ]}, f'{central} {secondary}', evaluate)
     assert output['video_assessment']['badge'] == badge
-    assert output['video_assessment']['material_claim_ids'] == [output['claims'][0]['claim_id']]
+    assert output['video_assessment']['material_claim_ids'] == [claim['claim_id'] for claim in output['claims']]
     assert output['video_assessment']['policy_trace']['centrality_agrees'] is False  # the disagreement stays visible
     assert output['centrality_conflict']['extracted_claim_ids'] == [output['claims'][0]['claim_id']]
 

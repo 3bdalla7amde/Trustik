@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import '../capture/feed-core.js';
 import { feedResponse, discovered, makeStack, mockResponse, FakeStorage, VTT, rawItem, sleep } from './_helpers.js';
+import { AUTO_RETRY_DELAYS_MS } from '../core/pipeline.js';
 
 const core = globalThis.TTFeedCore;
 const batch = (n, opts) => discovered(core.extractPrimaryList(feedResponse(n, opts)), opts);
@@ -485,4 +486,48 @@ test('queued work beyond the window waits for a revisit while retained work foll
   visit(1, 5);
   assert.equal(await stack.pipeline.idle(1000), true);
   assert.deepEqual(calls, [ids[0], ids[4], ids[3], ids[1]]);
+});
+
+test('v0.6: a retryable backend failure is retried automatically, at most twice, then marked exhausted', async () => {
+  const saved = [...AUTO_RETRY_DELAYS_MS];
+  AUTO_RETRY_DELAYS_MS.splice(0, AUTO_RETRY_DELAYS_MS.length, 5, 10);
+  try {
+    let calls = 0;
+    const failure = request => ({ ...mockResponse(request, { status: 'failed', claims: [] }),
+      error: { code: 'upstream_llm_failed', message: 'Gemini busy', retryable: true } });
+    const stack = await makeStack({ backendUrl: 'http://localhost:8080', analyzerFetch: async (_url, init) => {
+      calls++;
+      return new Response(JSON.stringify(failure(JSON.parse(init.body))), { status: 200 });
+    } });
+    const [item] = batch(1);
+    stack.pipeline.ingest([item]);
+    await stack.pipeline.idle();
+    assert.equal(calls, 1);
+    assert.deepEqual([stack.pipeline.getVideo(item.video_id).auto_retry.count, stack.pipeline.getVideo(item.video_id).auto_retry.limit], [1, 2]);
+    for (let i = 0; i < 40 && calls < 3; i++) { await sleep(10); await stack.pipeline.idle(); }
+    await sleep(30);
+    await stack.pipeline.idle();
+    const rec = stack.pipeline.getVideo(item.video_id);
+    assert.equal(calls, 3); // the first attempt plus two automatic retries, never more
+    assert.equal(rec.auto_retry.exhausted, true);
+    assert.equal(rec.timings.attempts.filter(attempt => attempt.reason === 'analysis_auto_retry').length, 2);
+  } finally {
+    AUTO_RETRY_DELAYS_MS.splice(0, AUTO_RETRY_DELAYS_MS.length, ...saved);
+  }
+});
+
+test('v0.6: a non-retryable failure is not retried', async () => {
+  let calls = 0;
+  const stack = await makeStack({ backendUrl: 'http://localhost:8080', analyzerFetch: async (_url, init) => {
+    calls++;
+    const request = JSON.parse(init.body);
+    return new Response(JSON.stringify({ ...mockResponse(request, { status: 'failed', claims: [] }),
+      error: { code: 'payload_too_large', message: 'too long', retryable: false } }), { status: 200 });
+  } });
+  const [item] = batch(1);
+  stack.pipeline.ingest([item]);
+  await stack.pipeline.idle();
+  await sleep(30);
+  assert.equal(calls, 1);
+  assert.equal(stack.pipeline.getVideo(item.video_id).auto_retry, undefined);
 });

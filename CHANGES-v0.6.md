@@ -54,17 +54,47 @@ Verified: 1,500 stored backend results, replayed through the badge logic, show a
 sent one (232 Trusted, 18 Misinformation, 0 lost). A live run against the v0.6 backend returned real badges.
 Live in Chrome after a clean reinstall: the owner reported badges working; I did not screenshot it.
 
+## Retries and error handling (owner decisions, 28 Nov)
+
+9. **Insufficient evidence: search again, then re-check.** The existing "second look" is now on
+   (`SECOND_LOOK_ENABLED=true` in `.env`; it was built but off and untested). An unsettled main claim gets one more
+   search and exactly one more check. Changes:
+   - It also fires when the checker took a side but fewer independent sources back it than the policy needs (2).
+     Before, it fired only when the checker said "insufficient". Live, that was the common case: #027, #046, #047.
+   - When the checker gives no follow-up query and every earlier wording was already searched, it searches the
+     claim plus "official publication" (Arabic: "المصدر الرسمي") instead of giving up.
+   - New search results trigger the re-check even when their pages block downloads. Before, only newly opened
+     pages did.
+   - **Bug fixed:** the second look crashed an analysis (`StopIteration`) when its search returned a URL that ranking
+     had already dropped. Found live on #074; a regression test fails without the fix.
+10. **A main claim the checker adds also decides the badge.** When the checker names a main claim that extraction
+    rated secondary, that claim joins the badge set: if contradicted it gives Misinformation, and Trusted needs it
+    supported. Extracted main claims beyond `MAIN_CLAIM_CAP=2` keep the cap's rule. Five older tests encoded the old
+    rule ("extracted claims decide") and were updated to the new one.
+11. **Failed videos retry automatically.** A failure the backend marks retryable (Gemini busy or timed out, backend
+    restarting, rate limit) is retried after 15 s, then after 45 s, then stops. A worker restart resumes the
+    schedule. Non-retryable failures (e.g. transcript too long) are not retried.
+12. **Clear error reasons.** A failed video now shows a grey note under its caption, e.g. "Not checked: The AI model
+    (Gemini) was busy or unavailable. Retrying automatically." Grey, so it never looks like a verdict. The side panel
+    gives the same reason plus the retry status. A partial analysis names the failed steps (e.g. "web search,
+    evidence check"). The pipeline dashboard does not count the grey note as a badge.
+
+Live check (v0.6 backend on port 8001, 8 test-set videos that had no verdict in run 22): the second look ran on 6
+(#039, #046, #047, #074, #078, #079). #039 went from "partly verified" to Trusted after its second look; #016 came back
+Trusted without needing one. With this few videos, run-to-run variance cannot be ruled out. Not a measured improvement.
+
 ## Other changes
 
 - The manifest has a fixed `key`, so the extension ID is always `gakjpikepfhnphmmolmnhnfafoahimkl`, from any folder.
   `TIKTRUST_EXTENSION_ORIGIN` in the backend `.env` is set to match, so **Backend settings** works without editing.
 - Extension version: 0.6.0.
-- Seven new extension tests cover the fixes above.
+- Ten new extension tests and five new backend tests cover the changes above.
 
-## Tests (28 Nov)
+## Tests (28 Nov, latest)
 
-- Backend: 694 passed (`.venv\Scripts\python.exe -m pytest -q`), with no backend code changes.
-- Extension: 149 passed (`node --test test/*.test.js`), 142 old and 7 new.
+- Backend: 699 passed (`.venv\Scripts\python.exe -m pytest -q`). One timing test in `test_crawl.py` failed once while a
+  live backend was running alongside and passed when rerun alone (a known flake).
+- Extension: 152 passed (`node --test test/*.test.js`).
 
 ## Live check (28 Nov, v0.6 backend, 3 test-set videos)
 

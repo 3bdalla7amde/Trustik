@@ -307,7 +307,7 @@ test('v0.6: a partial analysis shows the backend warning badge but never Trusted
   assert.equal(display(record('misinformation', 'misinformation', 'partial'), a)?.text, 'Misinformation detected');
   assert.equal(display(record('trusted', 'trusted', 'partial'), a), null);
   assert.equal(display(record('none', 'unverified', 'partial'), a), null);
-  assert.equal(display(record('misinformation', 'misinformation', 'failed'), a), null);
+  assert.equal(display(record('misinformation', 'misinformation', 'failed'), a).color, 'neutral'); // grey note, never a verdict
 });
 
 test('v0.6: a stale visual-coverage flag does not hide a Trusted badge the current analysis earned', () => {
@@ -362,4 +362,21 @@ test('v0.6: an untagged, linkless card is owned by its own player when the cover
   assert.equal(owner(desc(makeCard([a], 'ايام تسيب نفسك تعتاد القبح ! '), caption), origin), a);
   assert.equal(owner(desc(makeCard([a, b], 'ايام تسيب نفسك تعتاد القبح ! '), caption), origin), null);
   assert.equal(owner(desc(makeCard([a], 'A completely different caption'), caption), origin), null);
+});
+
+test('v0.6: a failed analysis shows a grey reason on the video, with its automatic retry', () => {
+  const failed = (code, extra = {}) => ({ video_id: a, v04: true, ...extra, analysis: {
+    video_id: a, status: 'failed', claims: [], error: { code, message: 'client: raw detail', retryable: true } } });
+  const busy = display(failed('upstream_llm_failed', { auto_retry: { count: 1, limit: 2, at: Date.now() + 15000 } }), a);
+  assert.deepEqual(busy, { color: 'neutral', text: 'Not checked: The AI model (Gemini) was busy or unavailable. Retrying automatically.' });
+  const offline = display(failed('transport_error', { auto_retry: { count: 2, limit: 2, exhausted: true } }), a);
+  assert.equal(offline.text, 'Not checked: The Trustik backend could not be reached. Is it running?');
+  assert.equal(display(failed('visit_skipped'), a), null);
+  assert.equal(display(failed('some_new_code'), a).text, 'Not checked: raw detail');
+  const copy = globalThis.TikTrustAssessmentCopy;
+  assert.equal(copy.retryNote({ auto_retry: { count: 1, limit: 2, at: 1 } }), 'Trustik will retry automatically (retry 1 of 2).');
+  assert.match(copy.retryNote({ auto_retry: { count: 2, limit: 2, exhausted: true } }), /Retried automatically 2 times/);
+  assert.equal(copy.partialReason({ pipeline_stages: [
+    { stage_id: 'grounded_search_0', status: 'failed' }, { stage_id: 'evidence_interpretation_video', status: 'failed' },
+    { stage_id: 'gemini_claim_extraction', status: 'ok' }] }), 'Some steps failed: web search, evidence check.');
 });

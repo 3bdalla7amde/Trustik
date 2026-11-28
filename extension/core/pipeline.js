@@ -17,6 +17,7 @@ import '../ui/assessment-copy.js';
 import '../reliability-banner/placement.js';
 
 const MAX_PROVENANCE = 50;
+export const AUTO_RETRY_DELAYS_MS = [15000, 45000];
 const ANALYSIS_MARKS = ['analyze_sent', 'analyze_received', 'result_ready'];
 
 export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer = null, clock = realClock, getSettings = () => ({}), notify = () => {}, log = () => {}, isInFeed = () => true, feedRank = () => 0, feedOrder = () => orderVideos(store.all()).map(rec => rec.video_id), onVisual = null, onVisitChange = null, dashboard = null, onDeferred = () => {} }) {
@@ -46,7 +47,8 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
   function dashboardBadge(row, rec, result) {
     const candidate = { ...rec, analysis: result, status: result.status };
     const placement = globalThis.TikTrustBannerPlacement;
-    const strict = placement.display({ ...candidate, v04: true }, rec.video_id);
+    const shown = placement.display({ ...candidate, v04: true }, rec.video_id);
+    const strict = shown?.color === 'neutral' ? null : shown; // a grey "Not checked" note is not a verdict badge
     const legacy = placement.display({ ...candidate, v04: false }, rec.video_id);
     dashboard.emit(row, 'badge', strict ? 'done' : 'nobadge', strict?.text, {
       ...(legacy?.text ? { legacy: legacy.text } : {}),
@@ -439,6 +441,7 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
         return;
       }
       rec.analysis = result;
+      noteAutoRetry(rec, result);
       if (dashboardRow && !result.mock) {
         dashboardBadge(dashboardRow, rec, result);
       }
@@ -460,6 +463,7 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
         status: 'failed', claims: [],
         error: { code: 'internal', message: 'Video analysis failed unexpectedly.', retryable: true },
       };
+      noteAutoRetry(rec, rec.analysis);
     } finally {
       if (mine === epoch) {
         if (!deferred) delete rec.pending_analysis;
@@ -564,6 +568,12 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     updateRetention();
     for (const rec of store.all()) {
       if (runtime.get(rec.video_id)?.running || activeAnalyses.has(rec.video_id)) continue;
+      // v0.6: a pending automatic retry outlives a worker restart.
+      if (rec.analysis?.status === 'failed' && rec.auto_retry?.at && !rec.auto_retry.exhausted) {
+        if (rec.auto_retry.at <= Date.now()) runAutoRetry(rec.video_id, rec.auto_retry.at);
+        else armAutoRetry(rec.video_id, rec.auto_retry.at);
+        continue;
+      }
       if (!['discovered', 'extracting', 'analysis_queued', 'analyzing'].includes(rec.status)) continue;
       if (rec.pending_analysis?.retry_at > Date.now()) onDeferred(rec.pending_analysis.retry_at);
       addRunMarker(rec, 'worker_restart');
@@ -578,6 +588,41 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     }
     dispatchLocal();
     scheduleAnalysis();
+  }
+
+  // v0.6: a video whose analysis FAILED with a retryable error (Gemini busy or timed out, backend restarting,
+  // rate limit) is retried automatically, up to AUTO_RETRY_DELAYS_MS.length times with growing waits.
+  // The schedule lives on the record (auto_retry) so the panel can show it and a restarted worker can resume it.
+  function noteAutoRetry(rec, result) {
+    if (result.status !== 'failed') {
+      delete rec.auto_retry;
+      return;
+    }
+    const count = rec.auto_retry?.count ?? 0;
+    if (result.mock || result.error?.retryable !== true || result.error.code === 'visit_skipped') return;
+    if (count >= AUTO_RETRY_DELAYS_MS.length) {
+      rec.auto_retry = { count, limit: AUTO_RETRY_DELAYS_MS.length, exhausted: true };
+      return;
+    }
+    const delay = Math.max(AUTO_RETRY_DELAYS_MS[count], Number(result.error.retry_after_ms) || 0);
+    rec.auto_retry = { count: count + 1, limit: AUTO_RETRY_DELAYS_MS.length, at: Date.now() + delay };
+    armAutoRetry(rec.video_id, rec.auto_retry.at);
+  }
+
+  function armAutoRetry(id, at) {
+    const armedEpoch = epoch;
+    onDeferred(at); // an alarm wakes a sleeping worker, which then calls resume()
+    const timer = setTimeout(() => {
+      if (armedEpoch === epoch) runAutoRetry(id, at);
+    }, Math.max(0, at - Date.now()));
+    timer?.unref?.();
+  }
+
+  function runAutoRetry(id, at) {
+    const rec = store.get(id);
+    if (!rec || rec.auto_retry?.at !== at || rec.analysis?.status !== 'failed') return false;
+    addRunMarker(rec, 'analysis_auto_retry');
+    return retryAnalysis(id);
   }
 
   function retryAnalysis(id) {

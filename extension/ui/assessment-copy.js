@@ -52,8 +52,49 @@
     }
     return text;
   }
+  // v0.6: say in plain words why an analysis failed, instead of only "Analysis failed".
+  const errors = {
+    upstream_llm_failed: 'The AI model (Gemini) was busy or unavailable.',
+    invalid_extraction_output: 'The AI model returned an answer Trustik could not use.',
+    deadline_exceeded: 'The analysis took longer than the time limit.',
+    timeout: 'The analysis took longer than the time limit.',
+    rate_limited: 'Too many requests at once; Trustik is waiting before trying again.',
+    upstream_factcheck_failed: 'The fact-check search service failed.',
+    transport_error: 'The Trustik backend could not be reached. Is it running?',
+    http_error: 'The Trustik backend returned an error.',
+    job_unavailable: 'The Trustik backend lost this job (it may have restarted).',
+    invalid_response: 'The Trustik backend sent a reply the extension could not read.',
+    payload_too_large: 'The transcript is too long to analyze.',
+    invalid_request: 'The backend rejected the request.',
+    internal: 'Something went wrong inside Trustik.',
+  };
+  const stageNames = [
+    [/extraction/, 'claim extraction'], [/search|fact_check/, 'web search'],
+    [/interpretation|checking/, 'evidence check'], [/retriev|crawl|fetch/, 'page download'],
+  ];
+  function errorReason(error) {
+    if (!error) return '';
+    return errors[error.code] ?? (error.message ? String(error.message).replace(/^client:\s*/, '') : 'Unknown error.');
+  }
+  // Which parts of a partial analysis failed, e.g. "web search, evidence check".
+  function partialReason(analysis) {
+    const failed = new Set();
+    for (const stage of analysis?.pipeline_stages ?? []) {
+      if ((stage.status ?? stage.outcome) !== 'failed') continue;
+      const name = stageNames.find(([pattern]) => pattern.test(stage.stage_id ?? ''))?.[1];
+      if (name) failed.add(name);
+    }
+    return failed.size ? `Some steps failed: ${[...failed].join(', ')}.` : '';
+  }
+  // No countdown: the panel redraws only when the record changes, so a seconds count would go stale.
+  function retryNote(record) {
+    const retry = record?.auto_retry;
+    if (!retry) return '';
+    if (retry.exhausted) return `Retried automatically ${retry.count} times without success. Use Retry in the Trustik popup.`;
+    return retry.at ? `Trustik will retry automatically (retry ${retry.count} of ${retry.limit}).` : '';
+  }
   globalThis.TikTrustAssessmentCopy = Object.freeze({
-    finding,
+    finding, errorReason, partialReason, retryNote,
     processing: status => Object.hasOwn(processing, status) ? processing[status] : 'Processing status unavailable',
     scope: 'This assessment covers the transcript. Visuals and on-screen text may contain other claims.',
   });

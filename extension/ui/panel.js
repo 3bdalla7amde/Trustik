@@ -50,7 +50,8 @@
     }
     const analysis = record.analysis?.video_id === id ? record.analysis : null;
     const transcript = record.transcript;
-    const nextSnapshot = JSON.stringify([record.status, analysis, transcript?.source, transcript?.language, transcript?.completeness]);
+    const nextSnapshot = JSON.stringify([record.status, analysis, transcript?.source, transcript?.language, transcript?.completeness,
+      record.auto_retry]);
     if (snapshot === nextSnapshot && host?.isConnected) return;
     const open = disclosure?.open ?? true;
     const focused = Boolean(host?.matches(':focus-within'));
@@ -85,7 +86,17 @@
     const assessment = analysis?.video_assessment;
     section.append(node('h2', assessment ? copy.finding(assessment.label, assessment) : copy.processing(record.status)));
     if (assessment) section.append(node('p', copy.scope, 'note'));
-    if (analysis?.status === 'partial' && assessment) section.append(node('p', 'Analysis incomplete.', 'note'));
+    if (analysis?.status === 'partial' && assessment) {
+      section.append(node('p', ['Analysis incomplete.', copy.partialReason(analysis)].filter(Boolean).join(' '), 'note'));
+    }
+    // v0.6: a failed analysis says why, and whether Trustik will retry it by itself.
+    if (analysis?.status === 'failed') {
+      const why = node('p', copy.errorReason(analysis.error));
+      why.dir = 'auto';
+      section.append(why);
+    }
+    const retrying = copy.retryNote(record);
+    if (retrying && analysis?.status === 'failed') section.append(node('p', retrying, 'note'));
     if (analysis?.mock) section.append(node('p', 'Synthetic test result.', 'note'));
     const rationale = assessment?.rationale ?? assessment?.reason;
     if (rationale) {
