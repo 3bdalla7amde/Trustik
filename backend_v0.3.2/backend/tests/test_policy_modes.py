@@ -37,7 +37,7 @@ async def test_saltwater_passage_and_snippet(monkeypatch, mode, stance, quote, l
             'title': name, 'link': f'https://{host}/fixture', 'snippet': snippet, 'quote': quoted,
         })
 
-    async def get_page(url, *, deadline, stage_budget, trace=None):
+    async def get_page(url, *, deadline, stage_budget, trace=None, interested=lambda: True, **_):
         assert url == 'https://whoi.edu/fixture'
         return PageResult(DocumentRetrieval(status='retrieved', final_url=url), PAGE)
 

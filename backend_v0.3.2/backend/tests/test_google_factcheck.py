@@ -42,7 +42,7 @@ async def test_google_and_serper_share_one_interpretation(status, google_payload
             return httpx.Response(200, json=response(json.dumps(EXTRACT)))
         prompt = json.loads(request.content)['contents'][0]['parts'][0]['text']
         from test_gemini_only import context_reply
-        assert 'First excerpt.' in prompt
+        assert HITS[0]['snippet'] in prompt
         if expected == 'reviews_found':
             assert 'Partly true' in prompt
             result = context_reply(prompt, stance='mixed', source_ids=[1])

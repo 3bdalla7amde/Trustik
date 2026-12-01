@@ -11,18 +11,48 @@ from .providers import ClaimReview, TranscriptEvaluation
 from .sources import SOURCE_POLICY_VERSION, SourceRegistry, classify_sources, default_registry, source_domain
 
 RULE_VERSION = 'v0.9-verdict-policy'
-PASSAGE_RULE_VERSION = 'v0.10-source-reliability-policy'
+PASSAGE_RULE_VERSION = 'v0.15-hybrid-evidence-policy'
 MODEL_RULE_VERSION = 'v0.11-model-stance-policy'
+NOT_CHECKED = 'Not checked: the evidence-checking model was unavailable.'
 MODEL_RATIONALE = "Gemini's reading of the retrieved sources. Not independently verified."
 FACTUAL_TYPES = {'factual', 'attribution'}
 DIRECTIONS = {'support', 'contradict'}
+# Videos in these domains need one more independent source before a badge (plan Q5).
+HIGH_RISK_DOMAINS = frozenset({'health'})  # extractor has no finance/safety label; economics is too broad
+BADGE_BY_LABEL = {'misinformation': 'misinformation', 'disinformation': 'misinformation', 'misleading': 'misleading'}
 
 
-def _independent_web_sources(candidates, minimum, *, separate_known_publishers=False, require_retrieved=False):
+def is_high_risk(domains) -> bool:
+    return bool(HIGH_RISK_DOMAINS & {str(d).strip().lower() for d in (domains or ())})
+
+
+def required_sources(base: int, *, strictness: str = 'standard', high_risk: bool = False) -> int:
+    if strictness == 'lenient':  # one fetched, quote-verified page; health claims keep the standard count
+        return base if high_risk else max(1, base - 1)
+    return base + (1 if strictness == 'strict' or high_risk else 0)
+
+
+def main_claim_ids(extraction, cap: int = 0) -> list[str]:
+    """The central claims a badge depends on, in the extractor's order of importance."""
+    # Interpretive/other claims are not checkable, so they never decide a badge (details panel only).
+    central = [claim.claim_id for claim in extraction.claims if claim.importance == 'central'
+               and getattr(claim, 'claim_type', 'factual') in FACTUAL_TYPES] if extraction else []
+    return central[:cap] if cap else central
+
+
+def _retrieved(item) -> bool:
+    # An opened page whose quote came from its search excerpt counts as a snippet.
+    return bool(item.document_retrieval and item.document_retrieval.status == 'retrieved'
+                and getattr(getattr(item, 'passage_assessment', None), 'quote_found_in_page', None) is not False)
+
+
+def _independent_web_sources(candidates, minimum, *, separate_known_publishers=False, require_retrieved=False,
+                             require_all_retrieved=False):
     for group in combinations(candidates, minimum):
         domains, origins, excerpts, evidence = zip(*group)
-        if require_retrieved and not any(item.document_retrieval and item.document_retrieval.status == 'retrieved'
-                                         for item in evidence):
+        if require_all_retrieved and not all(_retrieved(item) for item in evidence):
+            continue  # passage_only: every counted source must be a fetched page
+        if require_retrieved and not any(_retrieved(item) for item in evidence):
             continue  # snippets may corroborate a fetched page but cannot settle a claim alone
         if len(set(domains)) == len(set(origins)) == len(set(excerpts)) == minimum:
             if separate_known_publishers:
@@ -52,20 +82,20 @@ def _eligible_source(evidence, host, reputable_sites):
 
 
 def _model_citations(claim: Claim, review: ClaimReview, stance: str) -> list[str]:
-    passage_stance = 'supports' if stance == 'support' else 'contradicts'
     cited = []
     for source in review.sources:
-        if source.timing is not None and source.timing.status != 'aligned':
+        if source.role != stance:
+            continue
+        if source.timing is not None and not source.timing.counts:
             continue
         evidence = claim.evidence[source.source_id - 1]
         passage = source.passage or evidence.passage_assessment
-        role_matches = source.role == stance
-        if not role_matches and not (passage and passage.stance == passage_stance):
-            continue
         document = evidence.document_retrieval
         retrieved = document is not None and document.status == 'retrieved'
+        if retrieved and (not passage or passage.quote_found_in_page is not True):
+            continue
         snippet_only = evidence.kind == 'grounded_source' and not retrieved
-        if not role_matches or snippet_only:
+        if snippet_only:
             text = document.passage if retrieved else evidence.search_snippet
             if not passage or not quote_normalization(passage.quote, text or ''):
                 continue
@@ -76,7 +106,11 @@ def _model_citations(claim: Claim, review: ClaimReview, stance: str) -> list[str
 def assess_claim(claim: Claim, extracted: ExtractedClaim, review: ClaimReview | None, *,
                  reputable_sites: tuple[str, ...] = (), min_independent_web_sources: int = 2,
                  source_registry: SourceRegistry | None = None, source_verification_enabled: bool = True,
-                 policy_mode: str = 'strict') -> ClaimAssessment:
+                 policy_mode: str = 'strict', evidence_mode: str = 'snippet_allowed',
+                 strictness: str = 'standard', high_risk: bool = False,
+                 hybrid: bool = False, main: bool = True) -> ClaimAssessment:
+    min_independent_web_sources = required_sources(min_independent_web_sources, strictness=strictness,
+                                                   high_risk=high_risk)
     diagnostic_registry = source_registry
     if diagnostic_registry is None and not source_verification_enabled:
         diagnostic_registry = default_registry(reputable_sites)
@@ -115,11 +149,10 @@ def assess_claim(claim: Claim, extracted: ExtractedClaim, review: ClaimReview | 
     if not source_verification_enabled:
         # Reuse the copy groups without requiring verified publishers or reviewed origins.
         web = []
-        for evidence, host, excerpt, origin in candidates:
+        for evidence, host, excerpt, _ in candidates:
             provenance = evidence.source_provenance
-            # A source without a model origin is its own group unless code already grouped it as a copy.
-            group = provenance.independence_group or (
-                f'model:{origin}' if origin is not None else f'solo:{provenance.source_id}')
+            # Agreement is not copying: each source stands alone unless code grouped it as a copy.
+            group = provenance.independence_group or f'solo:{provenance.source_id}'
             web.append((source_domain(host), group, excerpt, evidence))
     elif source_registry is None:
         web = [
@@ -132,11 +165,20 @@ def assess_claim(claim: Claim, extracted: ExtractedClaim, review: ClaimReview | 
             (evidence.source_provenance.publisher_id, evidence.source_provenance.independence_group, excerpt, evidence)
             for evidence, _, excerpt, _ in candidates if _reviewed_web_source(evidence)
         ]
+    # Hybrid: a small claim may rest on snippets alone. Refuting any central claim needs the main-claim evidence.
+    page_rule = (main or (stance == 'contradict' and extracted.importance == 'central')) if hybrid else any(
+        e.document_retrieval is not None for e in claim.evidence)
     independent = _independent_web_sources(web, min_independent_web_sources,
                                            separate_known_publishers=not source_verification_enabled,
-                                           require_retrieved=(not source_verification_enabled and any(
-                                               e.document_retrieval is not None for e in claim.evidence)))
+                                           require_retrieved=not source_verification_enabled and page_rule,
+                                           require_all_retrieved=(evidence_mode == 'passage_only'
+                                                                  or min_independent_web_sources == 1))
+    if not independent and not source_verification_enabled and evidence_mode != 'passage_only':
+        # No page opened: one more independent site, each with its quote verified in its search excerpt.
+        independent = _independent_web_sources(web, min_independent_web_sources + 1, separate_known_publishers=True)
     qualifying = (reputable or primary or independent) if source_verification_enabled else independent
+    public_verified = (source_verification_enabled and endorsed and asserted and exact
+                       and stance in DIRECTIONS and stance_consistent and bool(qualifying))
     trace = ClaimPolicyTrace(
         interpretation_available=review is not None,
         asserted_in_extraction=asserted, endorsement_confirmed=endorsed,
@@ -154,6 +196,7 @@ def assess_claim(claim: Claim, extracted: ExtractedClaim, review: ClaimReview | 
         source_policy_version=SOURCE_POLICY_VERSION if diagnostic_registry is not None else None,
         source_verification_enabled=source_verification_enabled,
         policy_mode=policy_mode,
+        public_evidence_verified=public_verified,
         primary_record_ids=[e.evidence_id for e in primary] if diagnostic_registry is not None else None,
         primary_record_threshold_met=bool(primary) if diagnostic_registry is not None else None,
     )
@@ -167,7 +210,8 @@ def assess_claim(claim: Claim, extracted: ExtractedClaim, review: ClaimReview | 
         if stance == 'mixed':
             return ClaimAssessment(label='mixed', **fields, rationale=MODEL_RATIONALE)
         if exact and stance in DIRECTIONS:
-            cited = _model_citations(claim, review, stance)
+            cited = ([item.evidence_id for item in qualifying] if public_verified
+                     else _model_citations(claim, review, stance))
             if cited:
                 if stance == 'support':
                     return ClaimAssessment(label='supported', **fields, supporting_evidence_ids=cited,
@@ -187,6 +231,8 @@ def assess_claim(claim: Claim, extracted: ExtractedClaim, review: ClaimReview | 
         return ClaimAssessment(label='contradicted', **fields, contradicting_evidence_ids=ids,
                                rationale='Direct contradicting evidence met the provisional source threshold.')
     why = 'The available direct evidence fell below the provisional source threshold.'
+    if review is None:
+        why = NOT_CHECKED
     if review and exact and not stance_consistent:
         why = 'The overall evidence stance disagreed with the eligible source roles.'
     return ClaimAssessment(label='inconclusive', **fields, rationale=why)
@@ -195,8 +241,14 @@ def assess_claim(claim: Claim, extracted: ExtractedClaim, review: ClaimReview | 
 def assess_video(claims: list[Claim], status: str, *, transcript_complete: bool, limited: bool, mock: bool,
                  extraction: ExtractionResult | None = None, context: TranscriptEvaluation | None = None,
                  reasons: list[AssessmentReason] | None = None, evidence_checked_at: str | None = None,
-                 rule_version: str = RULE_VERSION) -> VideoAssessment:
-    material_ids = [claim.claim_id for claim in extraction.claims if claim.importance == 'central'] if extraction else []
+                 rule_version: str = RULE_VERSION, transcript_text: str | None = None,
+                 main_claim_cap: int = 0, private_claim_ids=frozenset()) -> VideoAssessment:
+    # Private facts (checker: assertion_type personal) cannot be published anywhere, so they never decide a badge.
+    all_central = [i for i in main_claim_ids(extraction) if i not in private_claim_ids]
+    main_ids = set(main_claim_ids(extraction, main_claim_cap)) - set(private_claim_ids)
+    # Central claims past the cap never block a badge by being unconfirmed, but a contradicted one still counts.
+    refuted = {claim.claim_id for claim in claims if claim.assessment and claim.assessment.label == 'contradicted'}
+    material_ids = [claim_id for claim_id in all_central if claim_id in main_ids or claim_id in refuted]
     central_ids = set(material_ids)
     material = [claim for claim in claims if claim.claim_id in central_ids]
     checkable = [claim for claim in material if claim.assessment and claim.assessment.policy_trace
@@ -211,15 +263,20 @@ def assess_video(claims: list[Claim], status: str, *, transcript_complete: bool,
 
     completed = status == 'completed'
     usable = status in {'completed', 'partial'}
-    # Blocks only when checking invents a central claim; dropping one is tolerated.
-    centrality_agrees = bool(context and set(context.central_claim_ids) <= central_ids)
-    candidates_valid = extraction is not None and not any(r.importance == 'central' for r in extraction.rejected_claims)
+    # The extracted central claims decide. A claim only the checker calls central blocks a badge if it is contradicted.
+    promoted = set(context.central_claim_ids) - set(all_central) if context else set()
+    centrality_agrees = bool(context) and not promoted
+    promoted_contradicted = any(claim.claim_id in promoted and claim.assessment
+                                and claim.assessment.label == 'contradicted' for claim in claims)
+    candidates_valid = extraction is not None and not any(
+        r.importance == 'central' and (not main_claim_cap or r.candidate_index < main_claim_cap)
+        for r in extraction.rejected_claims)
     coverage_reported = bool(context and context.main_message_covered)
     verifiable = bool(context and context.main_message_verifiable)
     missing_visual = bool(extraction and extraction.visual_context and
                           extraction.visual_context.needs_visual_context)
     adequately_assessed = (not missing_visual and completed and not mock and transcript_complete and verifiable and coverage_reported
-                           and centrality_agrees and candidates_valid and bool(material_ids) and not unresolved)
+                           and not promoted_contradicted and candidates_valid and bool(material_ids) and not unresolved)
     all_supported = bool(material_ids) and len(supported) == len(material_ids)
     # A truncated caption track may hide the speaker rejecting the claim, so it cannot support a public warning.
     warning = usable and not mock and context is not None and bool(contradicted) and transcript_complete
@@ -239,6 +296,14 @@ def assess_video(claims: list[Claim], status: str, *, transcript_complete: bool,
         and claim.assessment.label == 'contradicted' and claim.assessment.contradicting_evidence_ids
     ]
     central_supported = adequately_assessed and all_supported
+    # Misleading (plan rule): every central claim is supported, but a conclusion the speaker states
+    # outright is contradicted. The conclusion must appear verbatim in the transcript, so an inferred
+    # implication can never produce this badge.
+    conclusion = context.stated_conclusion if context else None
+    conclusion_stated = bool(conclusion and transcript_text is not None and
+                             ' '.join(conclusion.casefold().split()) in ' '.join(transcript_text.casefold().split()))
+    conclusion_contradicted = (central_supported and conclusion_stated and context.conclusion_stance == 'contradict'
+                               and bool(context.conclusion_source_ids))
     trusted = central_supported and not secondary_errors
     trace = VideoPolicyTrace(
         real_analysis=not mock, analysis_completed=completed, analysis_usable=usable,
@@ -247,9 +312,11 @@ def assess_video(claims: list[Claim], status: str, *, transcript_complete: bool,
         centrality_agrees=centrality_agrees, extraction_candidates_valid=candidates_valid,
         checkable_central_claims_present=bool(checkable), all_central_claims_supported=all_supported,
         supported_central_claim_ids=supported, contradicted_central_claim_ids=contradicted,
-        unresolved_central_claim_ids=unresolved, trusted_eligible=trusted, misinformation_eligible=warning,
+        unresolved_central_claim_ids=unresolved, trusted_eligible=central_supported, misinformation_eligible=warning,
     )
-    if warning and set(contradicted) == misleading_ids:
+    if conclusion_contradicted and not warning:
+        label, why = 'misleading', 'Evidence supports the central claims, but contradicts the conclusion the speaker draws.'
+    elif warning and set(contradicted) == misleading_ids:
         label, why = 'misleading', 'Retrieved evidence directly challenges the transcript’s central framing or implication.'
     elif warning:
         label, why = 'misinformation', 'Direct evidence contradicts a central factual claim the speaker endorses.'
@@ -267,10 +334,28 @@ def assess_video(claims: list[Claim], status: str, *, transcript_complete: bool,
         label, why = 'unassessed', 'No checkable claims were detected in the transcript.'
     elif mock:
         label, why = 'unassessed', 'Synthetic mode cannot establish real-world reliability.'
+    elif claims and usable and context is None:
+        label, why = 'unassessed', NOT_CHECKED
     elif not claims or not usable or (status == 'partial' and not assessed_ids):
         label, why = 'unassessed', 'No usable fact-check assessment was obtained.'
     elif context and not verifiable:
         label, why = 'unassessed', 'The central message is not a fact-checkable conclusion.'
+    elif not material_ids:
+        minor = [c for c in claims if c.claim_id in secondary_ids and c.assessment]
+        n_sup = sum(c.assessment.label == 'supported' for c in minor)
+        n_con = sum(c.assessment.label == 'contradicted' for c in minor)
+        label, why = 'unverified', (f'No central factual claim was extracted. Minor claims: {n_sup} supported, '
+                                    f'{n_con} contradicted, {len(minor) - n_sup - n_con} unresolved.')
+    elif assessed_ids and not unresolved:
+        blockers = [text for failed, text in (
+            (not transcript_complete, 'the caption track may be incomplete'),
+            (missing_visual, 'the claims depend on visual context'),
+            (not candidates_valid, 'a central claim candidate was rejected'),
+            (promoted_contradicted, 'a claim the checker called central is contradicted'),
+            (not coverage_reported, 'main-message coverage was not confirmed'),
+            (not completed, 'the analysis did not complete')) if failed]
+        label, why = 'partly_verified', ('All central claims were checked, but a badge is withheld: '
+                                         + ('; '.join(blockers) or 'a policy gate was not met') + '.')
     else:
         label, why = (('partly_verified', 'Some central claims were directly checked; others could not be resolved.')
                       if assessed_ids else ('unverified', 'Available evidence does not resolve the transcript’s main message.'))
@@ -293,6 +378,9 @@ def assess_video(claims: list[Claim], status: str, *, transcript_complete: bool,
         limitations.append("Claim labels are Gemini's unverified reading of search results.")
 
     details = list(reasons or [])
+    if conclusion_contradicted and not warning:
+        details.append(AssessmentReason(code='conclusion_contradicted', explanation=f'Stated conclusion: “{conclusion}”',
+                                        claim_ids=material_ids, direct_match=True))
     if central_supported:
         for claim in secondary_errors:
             details.append(AssessmentReason(
@@ -312,6 +400,8 @@ def assess_video(claims: list[Claim], status: str, *, transcript_complete: bool,
                 'mixed': 'conflicting_evidence', 'inconclusive': 'insufficient_evidence',
                 'not_assessed': 'non_checkable',
             }[assessment.label]
+            if assessment.rationale == NOT_CHECKED:
+                code = 'incomplete_coverage'  # nothing judged the evidence, so it cannot be called insufficient
             if assessment.label in {'supported', 'contradicted'} and not directional:
                 continue
             if any(reason.code == code and claim.claim_id in reason.claim_ids for reason in details):
@@ -323,15 +413,21 @@ def assess_video(claims: list[Claim], status: str, *, transcript_complete: bool,
             missing = [text for ok, text in [
                 (completed, 'analysis did not finish'), (transcript_complete, 'caption track may be incomplete'),
                 (verifiable, 'central message is not fact-checkable'), (coverage_reported, 'checker reported the central message as not covered'),
-                (centrality_agrees, 'checker found a central claim the extractor did not'),
+                (not promoted_contradicted, 'a claim the checker called central is contradicted'),
                 (candidates_valid, 'a central claim candidate was rejected'), (not unresolved, 'some central claims lack direct evidence'),
             ] if not ok]
             details.append(AssessmentReason(
                 code='incomplete_coverage', explanation='Not fully assessed: ' + '; '.join(missing or ['unknown']) + '.',
                 claim_ids=unresolved or material_ids,
             ))
+    if label in BADGE_BY_LABEL:
+        badge = BADGE_BY_LABEL[label]
+    elif central_supported:
+        badge = 'trusted'  # secondary errors are listed in details, they do not remove the badge
+    else:
+        badge = 'none'
     return VideoAssessment(
-        label=label, rationale=why, material_claim_ids=material_ids,
+        label=label, badge=badge, rationale=why, material_claim_ids=material_ids,
         assessed_claim_ids=[claim_id for claim_id in material_ids if claim_id in assessed_ids],
         coverage=round(coverage, 4), reasons=details, main_message_assessed=adequately_assessed,
         evidence_checked_at=evidence_checked_at, limitations=limitations, rule_version=rule_version, policy_trace=trace,

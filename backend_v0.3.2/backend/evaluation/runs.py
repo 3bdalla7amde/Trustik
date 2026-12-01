@@ -13,9 +13,9 @@ from .annotations import (
 )
 
 
-Checker = Literal["baseline", "redesigned"]
+Checker = Literal["baseline", "redesigned", "llm_only"]
 Status = Literal["completed", "partial", "no_checkable_claims", "failed"]
-Verdict = Literal[Badge, "unverified", "unassessed", "disinformation"]
+Verdict = Literal[Badge, "unverified", "unassessed", "disinformation", "trusted_with_minor_misinformation", "partly_verified"]
 ErrorCategory = Literal["validation", "rate_limit", "transport", "provider", "retrieval",
                         "interpretation", "http", "internal", "unclassified"]
 CATEGORIES = {"validation", "rate_limit", "transport", "provider", "retrieval", "interpretation", "http", "internal"}
@@ -54,7 +54,7 @@ class VideoPrediction(Record):
     def validate_prediction(self) -> VideoPrediction:
         if len({claim.claim_id for claim in self.claims}) != len(self.claims):
             raise ValueError("predicted claim IDs must be unique within a video")
-        if self.badge is not None and (self.mock or self.status not in {"completed", "partial"} or self.badge != self.verdict):
+        if self.badge is not None and (self.mock or self.status not in {"completed", "partial"}):
             raise ValueError("a badge must match the verdict of a usable, real analysis")
         if self.status == "no_checkable_claims" and self.claims:
             raise ValueError("no_checkable_claims requires an empty claim list")
@@ -142,6 +142,10 @@ def _badge(checker: Checker, body: dict, claims: list[ClaimPrediction]) -> Badge
     """Use the badge eligibility rules of the two existing extension versions."""
     assessment = body.get("video_assessment") or {}
     label = assessment.get("label")
+    if "badge" in assessment:  # v0.5 backends decide the public badge themselves
+        badge = assessment["badge"]
+        usable = not body.get("mock", False) and body["status"] in {"completed", "partial"}
+        return badge if usable and badge in DECISIVE_BADGES else None
     if body.get("mock", False) or body["status"] not in {"completed", "partial"} or label not in DECISIVE_BADGES:
         return None
     if checker == "baseline":

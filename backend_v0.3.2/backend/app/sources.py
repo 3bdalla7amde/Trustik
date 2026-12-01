@@ -16,13 +16,16 @@ from pydantic import Field, field_validator, model_validator
 from .models import Evidence, ExtractedClaim, NonBlank, SourceProvenance, Strict
 
 
-SOURCE_POLICY_VERSION = 'source-reliability-1'
+SOURCE_POLICY_VERSION = 'source-reliability-2'
 HOST_PATTERN = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
 TRACKING_KEYS = {'fbclid', 'gclid', 'msclkid'}
 SOCIAL_DOMAINS = {
     'reddit.com', 'redd.it', 'facebook.com', 'fb.com', 'fb.watch', 'instagram.com', 'instagr.am',
     'tiktok.com', 'youtube.com', 'youtu.be', 'youtube-nocookie.com', 'x.com', 'twitter.com', 't.co',
-    'threads.net', 'threads.com',
+    'threads.net', 'threads.com', 'linkedin.com', 'lnkd.in', 'substack.com', 'quora.com', 't.me', 'telegram.me',
+    'telegram.org', 'pinterest.com', 'snapchat.com', 'tumblr.com', 'vk.com',
+    # Not sources: translators, study cards, lyrics and document dumps.
+    'translate.google.com', 'quizlet.com', 'shazam.com', 'scribd.com',
 }
 WIRE_NAMES = {'reuters': 'reuters', 'the associated press': 'apnews', 'associated press': 'apnews', 'afp': 'afp'}
 SYNDICATION = re.compile(
@@ -47,6 +50,8 @@ def url_host(url: str) -> str:
 
 def is_social_url(url: str) -> bool:
     host = url_host(url)
+    if host.startswith('translate.google.') or host in {'google.com', 'www.google.com'} and '/goto?' in url:
+        return True
     return any(host == domain or host.endswith('.' + domain) for domain in SOCIAL_DOMAINS)
 
 
@@ -195,7 +200,7 @@ def _syndication(evidence: Evidence) -> set[str]:
 
 
 def classify_sources(evidence_list: list[Evidence], claim: ExtractedClaim, registry: SourceRegistry) -> None:
-    """Annotate sources and group potential copies without granting independence from model output."""
+    """Annotate sources and group copies from code-checked signals. Model origin hints are recorded, not counted."""
     proofs = []
     for evidence in evidence_list:
         final_url = evidence.document_retrieval.final_url if evidence.document_retrieval else None
@@ -249,9 +254,6 @@ def _group_reports(evidence_list: list[Evidence], origins: list[str | None]) -> 
             reasons.add('same_canonical_url')
         if origins[left] and origins[left] == origins[right]:
             reasons.add('same_reviewed_report')
-        left_hint, right_hint = evidence_list[left].model_origin_group, evidence_list[right].model_origin_group
-        if left_hint is not None and left_hint == right_hint:
-            reasons.add('same_model_report_hint')
         if wires[left] & wires[right] or a.publisher_id in wires[right] or b.publisher_id in wires[left]:
             reasons.add('shared_syndication_attribution')
         if _matching_passages(snippets[left], snippets[right]) or _matching_passages(pages[left], pages[right]):

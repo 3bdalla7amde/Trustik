@@ -13,7 +13,10 @@ from test_gemini_only import EXTRACT, HITS, REQ, ROOT, cfg, context_reply, respo
 # These are saved video records, not captures of the original HTTP request bodies.
 @pytest.mark.asyncio
 async def test_saved_rejected_trial_records_use_dated_wire_version():
-    trial = ROOT.parent.parent / '.files/Video_assesser/New folder/v0.2_trial.json'
+    relative_trial = '.files/Video_assesser/New folder/v0.2_trial.json'
+    trial = ROOT.parents[1] / relative_trial
+    if not trial.is_file():
+        trial = ROOT.parents[2] / relative_trial
     if not trial.is_file():
         pytest.skip('The historical export is available in the full project workspace.')
     records = json.loads(trial.read_text(encoding='utf-8-sig'))
@@ -142,6 +145,37 @@ async def test_synthetic_exchange_rate_review_cannot_demote_the_extracted_centra
     assert output['centrality_conflict']['proposed_claim_ids'] == [second['claim_id']]
     assert output['video_assessment']['material_claim_ids'] == [first['claim_id']]
     assert output['video_assessment']['label'] == 'unverified'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('extra,covered,badge', [
+    ('support', True, 'trusted'),
+    ('insufficient', True, 'trusted'),     # the checker copied a secondary claim into its central list
+    ('contradict', True, 'none'),
+    ('insufficient', False, 'none'),       # it says the main message was not covered
+])
+async def test_extracted_central_claims_decide_when_the_checker_adds_one(extra, covered, badge):
+    central = REQ['transcript']['text']
+    secondary = 'The bank opened a branch.'
+
+    def evaluate(prompt):
+        result = context_reply(prompt)
+        first, second = result['claim_results']
+        if extra == 'insufficient':
+            second.update(stance=extra, rationale_stance=extra, evidence_match='none', source_assessments=[])
+        elif extra == 'contradict':
+            second.update(next(item for item in context_reply(prompt, stance=extra)['claim_results']
+                               if item['claim_id'] == second['claim_id']))
+        result.update(central_claim_ids=[first['claim_id'], second['claim_id']], main_message_covered=covered)
+        return result
+
+    output, _ = await run_synthetic({**EXTRACT, 'claims': [
+        synthetic_claim(central), synthetic_claim(secondary, importance='secondary', centrality_reason='An aside.'),
+    ]}, f'{central} {secondary}', evaluate)
+    assert output['video_assessment']['badge'] == badge
+    assert output['video_assessment']['material_claim_ids'] == [output['claims'][0]['claim_id']]
+    assert output['video_assessment']['policy_trace']['centrality_agrees'] is False  # the disagreement stays visible
+    assert output['centrality_conflict']['extracted_claim_ids'] == [output['claims'][0]['claim_id']]
 
 
 @pytest.mark.asyncio

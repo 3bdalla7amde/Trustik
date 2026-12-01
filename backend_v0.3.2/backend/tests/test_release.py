@@ -25,6 +25,9 @@ async def test_persistent_cache_correlates_new_request_and_invalidates_changed_t
     third = valid(await send(create_app(config), {**second_req,
         'transcript': {**REQ['transcript'], 'text': 'A different transcript.'}}))
     assert third['telemetry']['cache']['hit'] is False
+    fresh = valid(await send(create_app(replace(config, analysis_cache_enabled=False)), second_req))
+    assert fresh['telemetry']['cache']['hit'] is False
+    assert fresh['analysis_id'] != first['analysis_id']
 
 
 @pytest.mark.asyncio
@@ -54,6 +57,27 @@ async def test_async_job_polling_and_single_flight():
         second = await client.get('/v1/jobs/' + b.json()['job_id'])
         assert valid(first)['analysis_id'] == valid(second)['analysis_id']
         assert second.json()['request_id'] == 'second_request_1'
+
+
+@pytest.mark.asyncio
+async def test_async_replay_recovers_terminal_failure_with_same_handle():
+    app = create_app(cfg())
+    headers = {'X-TikTrust-Async': '1', 'X-Mock-Scenario': 'extraction_failure', 'X-Mock-Delay-Ms': '15'}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        first, duplicate = await asyncio.gather(*(
+            client.post('/v1/analyze', json=REQ, headers=headers) for _ in range(2)
+        ))
+        job_id = first.json()['job_id']
+        assert duplicate.json()['job_id'] == job_id
+        for _ in range(100):
+            final = await client.get(f'/v1/jobs/{job_id}')
+            if final.status_code != 202:
+                break
+            await asyncio.sleep(.005)
+        assert valid(final)['status'] == 'failed'
+        replay = await client.post('/v1/analyze', json=REQ, headers=headers)
+        assert replay.json()['job_id'] == job_id
+        assert (await client.get(f'/v1/jobs/{job_id}')).json() == final.json()
 
 
 def test_one_reputable_fact_review_or_two_independent_websites():

@@ -5,15 +5,20 @@ import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from functools import partial
 from hashlib import sha256
+from io import BytesIO
+from io import BytesIO
 from importlib.util import find_spec
 from ipaddress import ip_address, ip_network
 from itertools import combinations
 import json
+from math import log
 import os
+from pathlib import Path
 import re
 import socket
+import subprocess
+import sys
 import time
 import unicodedata
 from urllib.parse import urljoin
@@ -21,13 +26,14 @@ from uuid import uuid4
 
 import httpx
 
+from . import open_apis
 from .config import CrawlSettings
 from .models import DocumentRetrieval, Evidence, ExtractedClaim
 from .sources import SourceRegistry, canonical_source_url, classify_sources, is_social_url, source_domain, url_host
 from .temporal import publication_day
 
 
-CRAWL_VERSION = 'static-crawl-6'
+CRAWL_VERSION = 'static-crawl-9'
 REDIRECTS = {301, 302, 303, 307, 308}
 BLOCKED_HTTP = {401, 402, 403, 429, 451}
 NAT64 = ip_network('64:ff9b::/96')
@@ -58,6 +64,11 @@ class Transfer:
     phase_seconds: dict[str, float] = field(default_factory=dict)
     http_status: int | None = None
     excluded_target: dict | None = None
+    interests: dict = field(default_factory=dict)
+
+    def require_interest(self) -> None:
+        if self.interests and not any(interested() for interested in self.interests.values()):
+            raise PageFailure('not_selected', 'visit_skipped')
 
     def phase_timings(self, now: float) -> dict[str, float]:
         timings = self.phase_seconds.copy()
@@ -108,8 +119,67 @@ def quote_normalization(quote: str | None, passage: str) -> str | None:
     return 'arabic_whitespace_v1' if needle and needle in _normalize_quote(passage) else None
 
 
+def _one_letter_apart(left: str, right: str) -> bool:
+    """One missing or extra letter inside a word of five letters or more. Digits must match."""
+    short, long = sorted((left, right), key=len)
+    return (len(short) >= 5 and len(long) == len(short) + 1 and short[0] == long[0] and short[-1] == long[-1]
+            and not any(char.isdigit() for char in left + right)
+            and any(long[:index] + long[index + 1:] == short for index in range(1, len(long) - 1)))
+
+
+def near_exact_quote(quote: str | None, passage: str) -> str | None:
+    """The passage's own wording when the quote differs from it by one letter in one word."""
+    wanted = _normalize_quote(quote or '').split()
+    if len(wanted) < 6:
+        return None
+    spans = [(match.start(), match.end(), _normalize_quote(match.group())) for match in re.finditer(r'\S+', passage)]
+    for start in range(len(spans) - len(wanted) + 1):
+        window = spans[start:start + len(wanted)]
+        wrong = [(word, found) for word, (_, _, found) in zip(wanted, window) if word != found]
+        if len(wrong) == 1 and _one_letter_apart(*wrong[0]):
+            return passage[window[0][0]:window[-1][1]]
+    return None
+
+
+def extract_pdf(content):
+    from pypdf import PdfReader
+    reader = PdfReader(BytesIO(content))
+    if reader.is_encrypted:
+        raise PageFailure('blocked', 'encrypted_pdf')
+    text = '\n'.join((page.extract_text() or '')[:16000] for page in reader.pages[:6])[:MAX_DOCUMENT_CHARS]
+    if len(text.split()) < MIN_WORDS:
+        raise PageFailure('extraction_failed', 'insufficient_readable_text')
+    return text, None, 'pdf'
+
+
+def publication_reference(html, url, allow_pdf):
+    if not isinstance(html, str) or 'citation_' not in html.lower():
+        return None
+    from lxml.etree import ParserError
+    from lxml.html import HTMLParser, fromstring
+    try:
+        tree = fromstring(html.encode(), parser=HTMLParser(no_network=True, encoding='utf-8'))
+    except (ParserError, ValueError):
+        return None
+    for node in tree.xpath('//head/meta[@name and @content]'):
+        name, value = node.get('name').lower(), node.get('content').strip()
+        if name == 'citation_doi' and re.fullmatch(r'10\.\d{4,9}/[A-Za-z0-9/._;()\-]{1,150}', value):
+            target = 'https://doi.org/' + value
+        elif name == 'citation_pdf_url' and allow_pdf:
+            target = urljoin(url, value)
+            if url_host(target) != url_host(url):
+                continue
+        else:
+            continue
+        canonical = canonical_source_url(target)
+        if canonical and canonical != canonical_source_url(url) and not is_social_url(canonical):
+            return canonical
+    return None
+
+
 def _ordered_terms(text: str) -> list[str]:
-    tokens = re.findall(r'[^\W_]+', _normalize_quote(text).casefold())
+    text = ''.join(str(unicodedata.decimal(ch)) if ch.isdecimal() else ch for ch in _normalize_quote(text).casefold())
+    tokens = re.findall(r'[^\W_]+', text)
     return [token for token in tokens if (len(token) >= 3 or token.isdecimal()) and token not in STOP_WORDS]
 
 
@@ -123,15 +193,105 @@ def _covers_proposition(text: str, terms: set[str]) -> bool:
     return len(matches) >= max(2, len(terms) * 0.6) and numbers <= matches
 
 
+JINA_FIRST_SECONDS = 7.0
+HARD_WORDING = re.compile(
+    r'\b(?:because|causes?|caused|leads? to|due to|only|unless|if|except|more than|less than|first|largest|most)\b'
+    r'|بسبب|يسبب|تسبب|يؤدي|[اأ]دى [اإ]لى|لأن|لان|فقط|[اإ]لا |بشرط|[اأ]كثر من|[اأ]قل من|[اأ]ول |[اأ]كبر|(?<!\w)لو ', re.IGNORECASE)
+LONG_CLAIM_TERMS = 12
+ARABIC_PREFIX = re.compile(r'^(?:وال|بال|فال|كال|لل|ال|و|ب|ل)(?=[\u0621-\u064a]{3})')
+
+
+def _word_stems(text: str) -> set[str]:
+    return {ARABIC_PREFIX.sub('', term) for term in _terms(text)}
+
+
+def _claim_stems(claim) -> list[set[str]]:
+    """The claim's own words, and its other-language search words, as alternatives."""
+    return [stems for stems in (_word_stems(claim.text), _word_stems(claim.search_query_alt or '')) if stems]
+
+
+def snippet_sites(claim, sources: list[dict]) -> int:
+    """Independent sites whose title and excerpt carry most of the claim and all its numbers."""
+    numbers = {term for term in _terms(claim.text) if term.isdecimal()}
+    sites = set()
+    for source in sources:
+        if 'review_date' in source or is_social_url(source['url']):
+            continue
+        found = _word_stems(f"{source['title']} {source['snippet']}")
+        if numbers <= found and any(len(stems & found) >= max(2, .6 * len(stems)) for stems in _claim_stems(claim)):
+            sites.add(source_domain(url_host(source['url'])))
+    return len(sites)
+
+
+GONE_PAGE_CODES = {'http_404', 'http_410'}
+
+
+def needs_pages(claim, sources: list[dict], main: bool) -> bool:
+    """Central claims always open pages (the policy needs one). Secondary claims open pages only when they are
+    long, compound or qualified and few snippet sites state them."""
+    if main:
+        return True
+    terms = _ordered_terms(claim.text)
+    difficulty = ((len(terms) >= LONG_CLAIM_TERMS) + (sum(term.isdecimal() for term in terms) >= 2)
+                  + bool(HARD_WORDING.search(claim.text)))
+    return difficulty >= 2 and snippet_sites(claim, sources) < 2
+
+
+def rank_hybrid_pages(sources: list[dict], claim, limit: int, exclusions: dict[int, str]) -> list[int]:
+    """Pages most likely to settle the claim: rare details over shared topic words, one page per site."""
+    texts = {}
+    for index, source in enumerate(sources):
+        if 'review_date' in source:
+            continue
+        if is_social_url(source['url']):
+            exclusions[index] = 'social_domain'
+        elif canonical_source_url(source['url']) is None:
+            exclusions[index] = 'invalid_https_target'
+        else:
+            texts[index] = _word_stems(f"{source['title']} {source['snippet']}")
+    scores = []
+    for index, found in texts.items():
+        best = 0.0
+        for stems in _claim_stems(claim):
+            weights = {stem: (2 if stem.isdecimal() or stem.isascii() else 1) / sum(
+                stem in other for other in texts.values()) ** .5 if any(stem in other for other in texts.values()) else 1
+                for stem in stems}
+            best = max(best, sum(weights[stem] for stem in stems & found) / sum(weights.values()))
+        if best < .15:
+            exclusions[index] = 'insufficient_term_match'
+            continue
+        snippet = sources[index]['snippet'].rstrip()
+        host = url_host(sources[index]['url'])
+        primary = host.endswith(('.gov', '.gov.eg', '.gov.uk', '.edu', '.int')) or host == 'doi.org'
+        # A cut-off excerpt hides the rest of a promising page, so opening it adds most.
+        scores.append((-(best + .1 * ('...' in snippet or '…' in snippet) + .1 * primary), index))
+    chosen, seen = [], set()
+    if not scores:  # paraphrased or other-language results: trust the search engine's own order
+        scores = [(0, index) for index, reason in exclusions.items() if reason == 'insufficient_term_match']
+        for _, index in scores:
+            exclusions.pop(index)
+    for _, index in sorted(scores):
+        site = source_domain(url_host(sources[index]['url']))
+        if site in seen:
+            exclusions[index] = 'same_site'
+        elif len(chosen) >= limit:
+            exclusions[index] = 'rank_or_claim_cap'
+        else:
+            chosen.append(index)
+            seen.add(site)
+    return chosen
+
+
 def select_pages(sources: list[dict], text: str, registry: SourceRegistry | None, limit: int,
-                 *, search_query: str = '', exclusions: dict[int, str] | None = None) -> list[int]:
+                 *, search_query: str = '', alt_query: str = '', exclusions: dict[int, str] | None = None) -> list[int]:
     if exclusions is None:
         exclusions = {}
     proposition = _ordered_terms(text)
     terms = set(proposition)
     query_terms = _terms(search_query) - terms
+    alt_terms = _terms(alt_query)
     phrases = set(zip(proposition, proposition[1:]))
-    candidates = []
+    candidates, alternates = [], set()
     for index, source in enumerate(sources):
         if 'review_date' in source:  # Published fact-check reviews use their existing API path.
             continue
@@ -147,17 +307,36 @@ def select_pages(sources: list[dict], text: str, registry: SourceRegistry | None
         candidate_terms = title | set(tokens)
         overlap = terms & candidate_terms
         query_overlap = query_terms & candidate_terms
-        if overlap or len(query_overlap) >= 2:
+        # A page in the other language shares no words with the claim, so it is matched on the second query.
+        alt_overlap = alt_terms & candidate_terms
+        if len(alt_overlap) < 2 or len(alt_overlap) <= len(overlap):
+            alt_overlap = set()
+        if overlap or len(query_overlap) >= 2 or alt_overlap:
             host = httpx.URL(canonical).host
             known = registry is not None and (host in registry.trusted_hosts or canonical in registry.by_url)
             nearby = phrases & set(zip(tokens, tokens[1:]))
+            primary = host.endswith(('.gov', '.gov.eg', '.gov.uk', '.edu')) or host in {
+                'doi.org', 'arxiv.org', 'who.int', 'worldbank.org', 'oecd.org',
+            }
             score = (3 * len(overlap) + len(terms & title) + 3 * len(nearby)
-                     + 3 * sum(term.isdecimal() for term in overlap) + 2 * bool(title & RECORD_TERMS))
+                     + 3 * sum(term.isdecimal() for term in overlap) + 2 * bool(title & RECORD_TERMS)
+                     + (2 if primary and len(overlap) >= 2 else 0))
+            if alt_overlap:
+                alternates.add(index)
+                score = (3 * len(alt_overlap) + len(alt_terms & title)
+                         + 3 * sum(term.isdecimal() for term in alt_overlap) + 2 * bool(title & RECORD_TERMS)
+                         + 2 * primary)
             candidates.append((-score, -len(query_overlap), not known, index, canonical))
         else:
             exclusions[index] = 'insufficient_term_match'
+    candidates.sort()
+    if alternates and limit > 1:
+        # One place for the best page in each language: their scores count different words.
+        best = [next((item for item in candidates if (item[3] in alternates) is group), None) for group in (False, True)]
+        lead = sorted(item for item in best if item)
+        candidates = lead + [item for item in candidates if item not in lead]
     seen, selected = set(), []
-    for _, _, _, index, canonical in sorted(candidates):
+    for _, _, _, index, canonical in candidates:
         if canonical in seen:
             exclusions[index] = 'canonical_duplicate'
         elif len(selected) >= limit:
@@ -215,6 +394,180 @@ def relevant_passage(document: str, text: str, limit: int, *, search_query: str 
     if best and best - 1 not in chosen and used + len(paragraphs[best - 1]) + 1 <= limit:
         chosen.add(best - 1)
     return '\n'.join(paragraphs[index] for index in sorted(chosen))
+
+
+SENTENCE_END = re.compile(r'[.!?؟۔](?=\s)|\n')
+SEGMENT_CHARS = 300
+
+
+def _stems(text: str) -> list[str]:
+    """Terms with Arabic conjunctions, prepositions and the article removed (وبالحديد -> حديد)."""
+    stems = []
+    for term in _ordered_terms(text):
+        bare = re.sub(r'^[وف]?(?:[بك]?ال|لل)(?=\w{3})', '', term)
+        stems.append(bare)
+    return stems
+
+
+def _segments(document: str) -> list[tuple[int, int]]:
+    """Sentence spans. A run without punctuation (captions, tables) is cut at spaces."""
+    spans, start = [], 0
+    ends = [match.end() for match in SENTENCE_END.finditer(document)] + [len(document)]
+    for end in ends:
+        while end - start > SEGMENT_CHARS:
+            cut = document.rfind(' ', start + SEGMENT_CHARS // 2, start + SEGMENT_CHARS)
+            cut = cut + 1 if cut > 0 else start + SEGMENT_CHARS
+            spans.append((start, cut))
+            start = cut
+        if document[start:end].strip():
+            spans.append((start, end))
+        start = end
+    return spans
+
+
+def evidence_excerpt(document: str, claim: str, limit: int, *, search_query: str = '', snippet: str = '') -> str:
+    """Only the sentences that bear on the claim, each with its neighbours, in document order.
+
+    Every piece is an exact substring, so quotes still verify. The search snippet locates the passage when the
+    page and the claim are in different languages."""
+    if len(document) <= SEGMENT_CHARS:
+        return document
+    spans = _segments(document)
+    words = [set(_stems(document[start:end])) for start, end in spans]
+    claim_terms = set(_stems(claim))
+    query_terms = set(_stems(search_query)) - claim_terms
+    snippet_terms = set(_stems(snippet)) - claim_terms - query_terms
+    wanted = claim_terms | query_terms | snippet_terms
+    frequency = {term: sum(term in found for found in words) for term in wanted}
+    ordered = _stems(claim)
+    phrases = set(zip(ordered, ordered[1:]))
+
+    def weight(term):
+        rarity = 1 + log(len(spans) / frequency[term])  # a word on every line says little about where to look
+        base = 1.0 if term in claim_terms else 0.5
+        return base * rarity * (2 if term.isdecimal() and term in claim_terms else 1)
+
+    scores = []
+    for index, (start, end) in enumerate(spans):
+        score = sum(weight(term) for term in wanted & words[index])
+        tokens = _stems(document[start:end]) if score else []
+        scores.append(score + sum(phrase in phrases for phrase in zip(tokens, tokens[1:])))
+    best = max(scores, default=0)
+    if not best:
+        return document[:min(limit, SEGMENT_CHARS)].strip()
+    chosen, used = set(), 0
+    for rank, index in enumerate(sorted(range(len(spans)), key=lambda i: (-scores[i], i))):
+        if scores[index] < 0.45 * best:
+            break
+        # The sentence after often holds the qualification; the one before names what "it" is.
+        for part in (index, index + 1, index - 1) if rank < 3 else (index,):
+            if 0 <= part < len(spans) and part not in chosen:
+                size = spans[part][1] - spans[part][0]
+                if used + size + 1 <= limit:
+                    chosen.add(part)
+                    used += size + 1
+    pieces, previous = [], None
+    for index in sorted(chosen):
+        start, end = spans[index]
+        if previous is not None and not document[previous:start].strip():
+            pieces[-1] = (pieces[-1][0], end)
+        else:
+            pieces.append((start, end))
+        previous = end
+    return '\n'.join(document[start:end].strip() for start, end in pieces)
+
+
+RESEARCH_SITES = (
+    'ncbi.nlm.nih.gov', 'europepmc.org', 'doi.org', 'arxiv.org', 'biorxiv.org', 'medrxiv.org', 'nature.com', 'science.org',
+    'sciencedirect.com', 'cell.com', 'thelancet.com', 'nejm.org', 'bmj.com', 'jamanetwork.com', 'cochranelibrary.com',
+    'springer.com', 'biomedcentral.com', 'wiley.com', 'plos.org', 'frontiersin.org', 'mdpi.com', 'oup.com',
+    'tandfonline.com', 'sagepub.com', 'cambridge.org', 'pnas.org', 'ahajournals.org', 'jstor.org', 'semanticscholar.org',
+)
+SUMMARY_CHARS = 280
+_HEADING = r'(?:^|\n|(?<=[.\s]))(?:\d+\.?\s*)?(?:{})(?:\s*[:.\n]\s*|\s+(?=[A-Z\u0621-\u064a]))'
+CONCLUSION = re.compile(_HEADING.format('Conclusions?|CONCLUSIONS?|Interpretation|INTERPRETATION|الخلاصة|الاستنتاجات?|الخاتمة'))
+RESULTS = re.compile(_HEADING.format('Results|RESULTS|Findings|FINDINGS|النتائج'))
+ABSTRACT = re.compile(_HEADING.format('Abstract|ABSTRACT|الملخص|ملخص البحث|المستخلص'))
+
+
+def _research_site(url: str) -> bool:
+    host = url_host(url)
+    return any(host == site or host.endswith('.' + site) for site in RESEARCH_SITES)
+
+
+def _is_research(url: str, document: str) -> bool:
+    if _research_site(url):
+        return True
+    return bool(ABSTRACT.search(document) and re.search(r'\bdoi(?:\.org/|:\s*)10\.\d{4}', document, re.IGNORECASE))
+
+
+def _opening(document: str, start: int) -> str:
+    """Whole sentences from a position, within the summary budget."""
+    text = document[start:start + SUMMARY_CHARS * 2].lstrip()
+    if len(text) <= SUMMARY_CHARS:
+        return text.strip()
+    ends = [match.end() for match in re.finditer(r'[.!?؟](?=\s)', text) if match.end() <= SUMMARY_CHARS]
+    return text[:ends[-1] if ends else text.rfind(' ', 0, SUMMARY_CHARS)].strip()
+
+
+def _section(pattern, document: str, begin: int = 0, end: int | None = None) -> tuple[int, str] | None:
+    """The first heading followed by real sentences. Menus and tables of contents also list the headings."""
+    for match in pattern.finditer(document, begin, len(document) if end is None else end):
+        text = _opening(document, match.end())
+        line = text.split('\n', 1)[0]
+        if len(line) >= 30 and re.search(r'[.!?؟](?:\s|$)', text) and text.count('\n') <= 2:
+            return match.start(), text
+    return None
+
+
+def research_summary(document: str, url: str) -> list[str]:
+    """What a research page itself reports: its abstract (the results part if marked) and its conclusion.
+
+    The first conclusion after the abstract is used, which is the abstract's own when it has one."""
+    if not _is_research(url, document):
+        return []
+    # A structured abstract opens with its own "Background:" heading, so its first line can be short.
+    heading = next((match for match in ABSTRACT.finditer(document)
+                    if re.search(r'[.!?؟]\s', document[match.end():match.end() + SUMMARY_CHARS])), None)
+    begin = heading.end() if heading else 0
+    parts = []
+    conclusion = _section(CONCLUSION, document, begin)
+    results = _section(RESULTS, document, begin, min(begin + 4000, conclusion[0] if conclusion else len(document)))
+    if results:
+        parts.append(results[1])
+    elif heading:
+        parts.append(_opening(document, begin))
+    if conclusion:
+        parts.append(conclusion[1])
+    elif url_host(url) == 'pubmed.ncbi.nlm.nih.gov':
+        # An unstructured abstract states its conclusion last.
+        paragraph = max(document.split('\n'), key=len)
+        spans = _segments(paragraph)
+        at = next((start for start, _ in reversed(spans) if len(paragraph) - start >= SUMMARY_CHARS // 2), 0)
+        parts.append(_opening(paragraph, at))
+    return [part for part in parts if len(part) >= 25]
+
+
+def page_evidence(document: str, claim: str, limit: int, url: str, *, search_query: str = '', snippet: str = '') -> str:
+    """The sentences about the claim, plus the abstract and conclusion of a research page."""
+    excerpt = evidence_excerpt(document, claim, limit, search_query=search_query, snippet=snippet)
+    for part in research_summary(document, url):
+        if part not in excerpt:
+            excerpt += '\n' + part
+    return excerpt
+
+
+BLOCK_PAGE = re.compile(
+    r'not a robot|verify(?:ing)? (?:that )?you are (?:a )?human|checking your browser|enable javascript and cookies|'
+    r'web server is down|error code:? 5\d\d|host error|attention required|access denied|request blocked|'
+    r'complete the security check|security verification|just a moment|too many requests|'
+    r'التحقق من أنك لست|لست روبوت', re.IGNORECASE)
+
+
+def is_block_page(text: str) -> bool:
+    """A robot check or server error returned in place of the page. Reported, never worked around."""
+    return len(text) < 1500 and bool(BLOCK_PAGE.search(text))
+
 
 async def resolve_host(host: str) -> tuple[str, ...]:
     answers = await asyncio.get_running_loop().getaddrinfo(
@@ -308,6 +661,7 @@ async def extract_static_html(html: str, final_url: str) -> tuple[str, str | Non
     return text[:MAX_DOCUMENT_CHARS], _page_date(tree)
 
 
+FALLBACK_STATUSES = {'blocked', 'timeout', 'network_error', 'extraction_failed', 'inaccessible'}
 MIN_WORDS = 40          # a page with less readable text than this is not usable evidence
 SHORT_PAGE_WORDS = 150  # markers below only matter on short pages; long articles may mention them
 CHALLENGE_MARKERS = ('verify you are human', 'checking your browser', 'are you a robot', 'unusual traffic',
@@ -421,32 +775,105 @@ async def extract_page(html: str, final_url: str, *, mode: str = 'auto') -> tupl
     raise PageFailure('extraction_failed', 'insufficient_readable_text' if tried else 'extractor_unavailable')
 
 
+PARSER_DOCUMENTS = 50  # recycle a parser process so untrusted pages cannot accumulate state in it
+
+
 class PageRetriever:
     """Share a bounded successful-content cache and coalesce repeated URLs."""
 
     def __init__(self, settings: CrawlSettings, *, transport=None, resolver=resolve_host, extractor=None):
         self.settings = settings
         self.resolver = resolver
-        self.extractor = extractor or partial(extract_page, mode=settings.extractor)
+        self.extractor = extractor
         self.client = httpx.AsyncClient(
             transport=transport, trust_env=False, follow_redirects=False,
             limits=httpx.Limits(max_connections=settings.concurrency, max_keepalive_connections=0),
         )
+        # Separate client for fixed, public API hosts (Wikipedia, NCBI, Europe PMC).
+        self.jina_paused_until = 0.0
+        self.api_client = httpx.AsyncClient(transport=transport, trust_env=False, follow_redirects=True)
         self.slots = asyncio.Semaphore(settings.concurrency)
         self.cache: OrderedDict[str, tuple[float, PageResult]] = OrderedDict()
         self.inflight: dict[str, InFlightPage] = {}
         self.loads: set[asyncio.Task] = set()
+        self.parsers: list = []  # idle (process, documents served)
 
     async def close(self):
         tasks = list(self.loads)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        while self.parsers:
+            await self._kill_parser(self.parsers.pop()[0])
         await self.client.aclose()
+        await self.api_client.aclose()
+
+    async def warm(self):
+        """Start the parser processes before the first page needs one."""
+        if self.extractor is None:
+            started = await asyncio.gather(*(self._spawn_parser() for _ in range(self.settings.concurrency)))
+            self.parsers.extend((process, 0) for process in started)
+
+    @staticmethod
+    async def _kill_parser(process):
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await process.communicate()
+
+    async def _spawn_parser(self):
+        environment = {name: os.environ[name] for name in (
+            'PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR', 'USERPROFILE', 'LOCALAPPDATA',
+            'APPDATA', 'HOME', 'PYTHONPATH',
+        ) if name in os.environ}
+        environment['LITELLM_LOCAL_MODEL_COST_MAP'] = 'True'
+        environment['CRAWL4AI_NO_CLOUD_NOTICE'] = '1'
+        return await asyncio.create_subprocess_exec(
+            sys.executable, '-m', 'app.document_parser', cwd=Path(__file__).resolve().parents[1],
+            env=environment, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0,
+        )
+
+    async def parse(self, document, url):
+        if self.extractor is not None and isinstance(document, str):
+            return await self.extractor(document, url)
+        body = document.encode() if isinstance(document, str) else document
+        header = json.dumps({'pdf': isinstance(document, bytes), 'url': url, 'mode': self.settings.extractor,
+                             'length': len(body)}).encode()
+        process, served = None, 0
+        while self.parsers and process is None:
+            process, served = self.parsers.pop()
+            if process.returncode is not None:
+                await process.communicate()
+                process, served = None, 0
+        if process is None:
+            process = await self._spawn_parser()
+        try:
+            process.stdin.write(header + b'\n' + body)
+            await process.stdin.drain()
+            size = int(await process.stdout.readline())
+            response = json.loads(await process.stdout.readexactly(size))
+        except (OSError, ValueError, asyncio.IncompleteReadError) as exc:
+            await self._kill_parser(process)
+            raise PageFailure('extraction_failed', 'parser_process_failed') from exc
+        except asyncio.CancelledError:
+            await self._kill_parser(process)
+            raise
+        if served + 1 < PARSER_DOCUMENTS and len(self.parsers) < self.settings.concurrency:
+            self.parsers.append((process, served + 1))
+        else:
+            await self._kill_parser(process)
+        if 'error' in response:
+            raise PageFailure(*response['error'])
+        return response['result']
 
     async def _download(self, url: str, transfer: Transfer) -> tuple[str, str, bool]:
         visited = set()
         for hop in range(self.settings.max_redirects + 1):
+            transfer.require_interest()
             transfer.enter('destination')
             if is_social_url(url):
                 transfer.excluded_target = url_diagnostic(url)
@@ -475,10 +902,12 @@ class PageRetriever:
             address = min(addresses, key=lambda ip: (ip_address(ip).version, ip_address(ip).packed))
             request = httpx.Request(
                 'GET', target.copy_with(host=address),
-                headers={'Host': host, 'User-Agent': 'TikTrust evidence retrieval',
-                         'Accept': 'text/html, application/xhtml+xml', 'Accept-Encoding': 'identity'},
+                headers={'Host': host, 'User-Agent': 'Trustik evidence retrieval',
+                         'Accept': ('text/html, application/xhtml+xml, application/pdf' if self.settings.pdf_enabled
+                                    else 'text/html, application/xhtml+xml'), 'Accept-Encoding': 'identity'},
                 extensions={'sni_hostname': host},
             )
+            transfer.require_interest()
             transfer.requests += 1
             transfer.enter('response_headers')
             response = await self.client.send(request, stream=True, follow_redirects=False)
@@ -496,9 +925,10 @@ class PageRetriever:
                 if status != 200:
                     raise PageFailure('inaccessible', f'http_{status}')
                 content_type = response.headers.get('content-type', '').split(';', 1)[0].strip().lower()
-                if content_type == 'application/pdf':
+                pdf = content_type == 'application/pdf'
+                if pdf and (not self.settings.pdf_enabled or find_spec('pypdf') is None):
                     raise PageFailure('unsupported_content', 'pdf_response')
-                if content_type not in {'text/html', 'application/xhtml+xml'}:
+                if not pdf and content_type not in {'text/html', 'application/xhtml+xml'}:
                     raise PageFailure('unsupported_content', 'non_html_response')
                 if response.headers.get('content-encoding', 'identity').strip().lower() != 'identity':
                     raise PageFailure('unsupported_content', 'encoded_response')
@@ -516,7 +946,9 @@ class PageRetriever:
                         truncated = len(chunk) > remaining or not declared_complete
                         break
                 transfer.enter('decode')
-                if content.startswith(b'%PDF-'):
+                if pdf and content.startswith(b'%PDF-') and not truncated:
+                    return bytes(content), canonical, False
+                if pdf or content.startswith(b'%PDF-'):
                     raise PageFailure('unsupported_content', 'pdf_response')
                 html = _decode(bytes(content), response.headers.get('content-type', ''), truncated=truncated, strict=True)
                 return html, canonical, truncated
@@ -524,7 +956,7 @@ class PageRetriever:
                 await response.aclose()
         raise PageFailure('inaccessible', 'redirect_limit_or_missing_location')
 
-    async def _load(self, url: str, transfer: Transfer, trace) -> PageResult:
+    async def _load(self, url: str, transfer: Transfer, trace, allow_archive: bool = False) -> PageResult:
         started = time.perf_counter()
         def dashboard(stage, state):
             if trace:
@@ -541,19 +973,52 @@ class PageRetriever:
                       http_requests=transfer.requests, bytes_received=transfer.received,
                       excluded_target=transfer.excluded_target, cache='fresh')
 
+        if self.settings.hybrid and self.settings.jina_enabled and open_apis.match(url) is None:
+            try:
+                async with asyncio.timeout(max(.1, transfer.deadline - time.perf_counter())), self.slots:
+                    transfer.require_interest()
+                    transfer.started = True
+                    dashboard('fetch', 'running')
+                    # At least a third of the remaining time stays for the direct download.
+                    limit = max(.5, min(JINA_FIRST_SECONDS, (transfer.deadline - time.perf_counter()) * 2 / 3))
+                    found = await self._jina(url, transfer, limit, 'direct')
+            except (TimeoutError, PageFailure):
+                found = None
+            if found is not None:
+                text, published, _ = found
+                text = text[:MAX_DOCUMENT_CHARS]
+                published = str(published or '')[:10]
+                dashboard('fetch', 'done')
+                meta = DocumentRetrieval(
+                    status='retrieved', cache='fresh', final_url=url, extractor='jina_reader',
+                    document_id='page_' + sha256((url + '\n' + text).encode('utf-8')).hexdigest()[:24],
+                    retrieved_at=datetime.now(timezone.utc).isoformat(),
+                    published_on=published if re.fullmatch(r'\d{4}-\d\d-\d\d', published) else None)
+                return self._finish(url, transfer, started, meta, text, report)
         try:
             async with asyncio.timeout(self.settings.timeout_seconds), self.slots:
                 if time.perf_counter() >= transfer.deadline:
                     raise TimeoutError
+                transfer.require_interest()
                 transfer.started = True
                 dashboard('fetch', 'running')
+                api = await self._open_api(url, transfer)
+                if api is not None:  # official interface answered; skip the page download
+                    text, final_url, extractor = api
+                    dashboard('fetch', 'done')
+                    document_id = 'page_' + sha256((url + '\n' + text).encode('utf-8')).hexdigest()[:24]
+                    meta = DocumentRetrieval(status='retrieved', document_id=document_id, final_url=url, cache='fresh',
+                                             retrieved_at=datetime.now(timezone.utc).isoformat(), extractor=extractor)
+                    return self._finish(url, transfer, started, meta, text[:MAX_DOCUMENT_CHARS], report)
                 html, final_url, truncated = await self._download(url, transfer)
                 dashboard('fetch', 'done')
                 retrieved_at = datetime.now(timezone.utc).isoformat()
                 transfer.enter('extraction')
                 dashboard('crawl', 'running')
                 try:
-                    text, published_on, *used = await self.extractor(html, final_url)
+                    text, published_on, *used = await self.parse(html, final_url)
+                    if is_block_page(text):
+                        raise PageFailure('blocked', 'access_challenge')
                     dashboard('crawl', 'done')
                 except PageFailure:
                     raise
@@ -564,6 +1029,7 @@ class PageRetriever:
             document_id = 'page_' + sha256((final_url + '\n' + text).encode('utf-8')).hexdigest()[:24]
             meta = DocumentRetrieval(status='retrieved', document_id=document_id, final_url=final_url, cache='fresh',
                                      retrieved_at=retrieved_at, published_on=published_on,
+                                     primary_reference_url=publication_reference(html, final_url, self.settings.pdf_enabled),
                                      extractor=used[0] if used else None)
         except PageFailure as exc:
             text, meta = None, DocumentRetrieval(status=exc.status, error_code=exc.code, final_url=final_url)
@@ -574,22 +1040,102 @@ class PageRetriever:
         except asyncio.CancelledError:
             report('cancelled')
             raise
+        if text is None and meta.status in FALLBACK_STATUSES and time.perf_counter() < transfer.deadline:
+            alternative = await self._fallback(url, transfer, allow_archive)
+            if alternative is not None:
+                text, source_url, extractor = alternative
+                meta = DocumentRetrieval(status='retrieved', cache='fresh', final_url=url, extractor=extractor,
+                                         document_id='page_' + sha256((url + '\n' + text).encode('utf-8')).hexdigest()[:24],
+                                         retrieved_at=datetime.now(timezone.utc).isoformat())
+                dashboard('fetch', 'done')
         if meta.status != 'retrieved' and transfer.started:
             dashboard('crawl' if final_url is not None else 'fetch', 'failed')
-        report(meta.status, meta.error_code, meta.extractor)
         meta.body_truncated = truncated or None
+        return self._finish(url, transfer, started, meta, text, report)
+
+    async def _open_api(self, url: str, transfer: Transfer):
+        """Try the site's official interface; any failure falls back to the normal download."""
+        if not self.settings.open_apis_enabled or open_apis.match(url) is None:
+            return None
+        try:
+            remaining = max(0.5, min(self.settings.timeout_seconds, transfer.deadline - time.perf_counter()))
+            transfer.requests += 1
+            result = await open_apis.fetch(url, self.api_client, contact=self.settings.open_api_contact, timeout=remaining)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+        if result is None or len(_clean_text(result[0]).split()) < MIN_WORDS:
+            return None
+        return _clean_text(result[0]), result[1], result[2]
+
+    async def _jina(self, url: str, transfer: Transfer, timeout: float, engine: str):
+        """(text, publication time) from Jina Reader, or None. A spent allowance pauses it for a minute."""
+        if not self.settings.jina_enabled or time.monotonic() < self.jina_paused_until:
+            return None
+        headers = {'Accept': 'application/json', 'X-Return-Format': 'text', 'X-Engine': engine}
+        if self.settings.jina_api_key:
+            headers['Authorization'] = f'Bearer {self.settings.jina_api_key}'
+        try:
+            transfer.requests += 1
+            response = await self.api_client.get('https://r.jina.ai/' + url, headers=headers, timeout=timeout)
+            if response.status_code in {401, 402, 429}:
+                self.jina_paused_until = time.monotonic() + 60
+            if response.status_code == 200:
+                data = response.json().get('data') or {}
+                text = _clean_text(data.get('content') or data.get('text') or '')
+                warning = str(data.get('warning') or '').casefold()
+                final = data.get('url')
+                if (len(text.split()) >= MIN_WORDS and not is_block_page(text)
+                        and not (isinstance(final, str) and is_social_url(final))
+                        and not re.search(r'\b(40[1-3]|429|blocked|captcha)\b', warning)):
+                    return text, data.get('publishedTime'), str(response.url)
+        except (httpx.HTTPError, ValueError, AttributeError):
+            pass
+        return None
+
+    async def _fallback(self, url: str, transfer: Transfer, allow_archive: bool):
+        """Blocked or failed page: archived copy (claims with no time reference), then Jina Reader."""
+        def remaining():
+            return max(0.5, min(self.settings.timeout_seconds, transfer.deadline - time.perf_counter() + 2))
+        if allow_archive and self.settings.wayback_enabled:
+            try:
+                transfer.requests += 1
+                lookup = await self.api_client.get('https://archive.org/wayback/available', params={'url': url},
+                                                   timeout=remaining())
+                snapshot = (lookup.json().get('archived_snapshots') or {}).get('closest') or {}
+                if snapshot.get('available') and str(snapshot.get('status', '200')).startswith('2'):
+                    # id_ asks for the original page bytes without the Wayback toolbar.
+                    raw_url = re.sub(r'/web/(\d+)/', r'/web/\1id_/', snapshot['url'], count=1)
+                    transfer.requests += 1
+                    page = await self.api_client.get(raw_url, timeout=remaining())
+                    if page.status_code == 200 and 'html' in page.headers.get('content-type', 'text/html'):
+                        text, *_ = await self.parse(page.text, url)
+                        if len(text.split()) >= MIN_WORDS and not is_block_page(text):
+                            return text[:MAX_DOCUMENT_CHARS], raw_url, 'wayback'
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, PageFailure):
+                pass
+        if not self.settings.hybrid:  # hybrid mode has already asked Jina first
+            found = await self._jina(url, transfer, remaining() + 5, self.settings.jina_engine)
+            if found is not None:
+                return found[0][:MAX_DOCUMENT_CHARS], found[2], 'jina_reader'
+        return None
+
+    def _finish(self, url, transfer, started, meta, text, report):
+        report(meta.status, meta.error_code, meta.extractor)
         meta.duration_ms = round((time.perf_counter() - started) * 1000, 3)
         meta.http_requests = transfer.requests
         meta.bytes_received = transfer.received
         meta.attempted = transfer.started
         result = PageResult(meta, text)
-        if text is not None and self.settings.cache_entries and self.settings.cache_ttl_seconds:
+        blocked = meta.error_code in {'http_401', 'http_402', 'http_403'}
+        if self.settings.cache_entries and (text is not None and self.settings.cache_ttl_seconds
+                                            or blocked and self.settings.negative_ttl_seconds):
             self.cache[url] = (time.monotonic(), result)
             if len(self.cache) > self.settings.cache_entries:
                 self.cache.popitem(last=False)
         return result
 
-    async def get(self, url: str, *, deadline: float, stage_budget: bool = False, trace=None) -> PageResult:
+    async def get(self, url: str, *, deadline: float, stage_budget: bool = False, trace=None, interested=lambda: True,
+                  allow_archive: bool = False) -> PageResult:
         started = time.perf_counter()
         if is_social_url(url):
             return PageResult(DocumentRetrieval(status='not_selected', error_code='social_domain'))
@@ -603,7 +1149,8 @@ class PageRetriever:
         cached = self.cache.get(canonical)
         if cached:
             stored, result = cached
-            if time.monotonic() - stored < self.settings.cache_ttl_seconds:
+            ttl = self.settings.cache_ttl_seconds if result.text is not None else self.settings.negative_ttl_seconds
+            if time.monotonic() - stored < ttl:
                 self.cache.move_to_end(canonical)
                 return PageResult(result.retrieval.model_copy(update={
                     'cache': 'stored', 'http_requests': 0, 'bytes_received': 0, 'attempted': False,
@@ -616,12 +1163,14 @@ class PageRetriever:
             if len(self.inflight) >= self.settings.concurrency * 8:
                 return PageResult(DocumentRetrieval(status='unavailable', error_code='page_capacity'))
             transfer = Transfer(deadline)
-            page = InFlightPage(asyncio.create_task(self._load(canonical, transfer, trace)), transfer)
+            page = InFlightPage(asyncio.create_task(self._load(canonical, transfer, trace, allow_archive)), transfer)
             self.loads.add(page.task)
             page.task.add_done_callback(self.loads.discard)
             self.inflight[canonical] = page
         page.transfer.deadline = max(page.transfer.deadline, deadline)
         page.waiters += 1
+        waiter = object()
+        page.transfer.interests[waiter] = interested
 
         def report_interrupted(status, reason):
             if trace:
@@ -652,6 +1201,7 @@ class PageRetriever:
             raise
         finally:
             page.waiters -= 1
+            del page.transfer.interests[waiter]
             if page.waiters == 0 and self.inflight.get(canonical) is page:
                 self.inflight.pop(canonical)
                 if not page.task.done():
@@ -670,7 +1220,9 @@ class PageRetriever:
 def _enough_page_candidates(evidence: list[Evidence], claim: ExtractedClaim, terms: set[str],
                             registry: SourceRegistry | None, minimum: int, prefer_known: bool) -> bool:
     ready = [item.model_copy() for item in evidence if item.document_retrieval and item.document_retrieval.passage
-             and _covers_proposition(item.document_retrieval.passage, terms)]
+             and (_covers_proposition(item.document_retrieval.passage, terms)
+                  or claim.search_query_alt
+                  and _covers_proposition(item.document_retrieval.passage, _terms(claim.search_query_alt)))]
     if len(ready) < minimum:
         return False
     classify_sources(ready, claim, registry if registry is not None else SourceRegistry())
@@ -689,21 +1241,48 @@ def _enough_page_candidates(evidence: list[Evidence], claim: ExtractedClaim, ter
 
 async def enrich_sources(retriever: PageRetriever, sources: list[dict], evidence: list[Evidence],
                          claim: ExtractedClaim, registry: SourceRegistry | None, deadline: float,
-                         *, minimum: int, prefer_known: bool, trace=None) -> None:
+                         *, minimum: int, prefer_known: bool, trace=None, interested=lambda: True,
+                         stage_cache=None, checkpoint=None, main: bool = True) -> None:
+    for source in sources:
+        if 'snippet' not in source:
+            source['snippet'] = source.get('search_snippet', '')
     exclusions = {}
-    ranked = select_pages(sources, claim.text, registry if prefer_known else None, retriever.settings.pages_per_claim,
-                          search_query=claim.search_query, exclusions=exclusions)
-    target = min(len(ranked), minimum)
+    if not retriever.settings.hybrid:
+        ranked = select_pages(sources, claim.text, registry if prefer_known else None, retriever.settings.pages_per_claim,
+                              search_query=claim.search_query, alt_query=claim.search_query_alt or '', exclusions=exclusions)
+    elif needs_pages(claim, sources, main):
+        # One spare replaces a page that fails to open.
+        ranked = rank_hybrid_pages(sources, claim, retriever.settings.pages_per_claim + 1, exclusions)
+    else:
+        ranked = []
+        exclusions.update((index, 'snippets_sufficient') for index in range(len(sources)))
+    if not retriever.settings.hybrid and claim.domain in {'health', 'science'} and not any(
+            _research_site(sources[index]['url']) for index in ranked):
+        # A paper found for an Arabic claim shares no words with it. Read the best one as an extra page.
+        paper = next((index for index, reason in sorted(exclusions.items())
+                      if reason in {'insufficient_term_match', 'rank_or_claim_cap'}
+                      and _research_site(sources[index]['url'])), None)
+        if paper is not None:
+            exclusions.pop(paper)
+            ranked = [*ranked[:1], paper, *ranked[1:]]
+    # Central claims open the top pages in parallel: the policy needs an opened page, and snippets rarely suffice.
+    target = (min(len(ranked), retriever.settings.pages_per_claim) if retriever.settings.hybrid and main
+              else min(len(ranked), minimum, retriever.settings.pages_per_claim))
     remaining = iter(ranked)
     terms = _terms(claim.text)
 
-    def apply_result(index, result):
+    async def apply_result(index, result):
         item, source = evidence[index], sources[index]
         item.document_retrieval = result.retrieval
         if result.text is None:
             return
-        passage = relevant_passage(result.text, claim.text, retriever.settings.passage_chars,
-                                   search_query=claim.search_query)
+        async def extract():
+            return page_evidence(result.text, claim.text, retriever.settings.passage_chars, source['url'],
+                                 search_query=claim.search_terms, snippet=source.get('snippet') or '')
+        passage = (await stage_cache.get('passage', [CRAWL_VERSION, sha256(result.text.encode()).hexdigest(),
+                                                   claim.text, claim.search_terms, retriever.settings.passage_chars,
+                                                   'excerpt-2', source['url'], source.get('snippet') or ''], extract)
+                   if stage_cache else await extract())
         item.document_retrieval = result.retrieval.model_copy(update={'passage': passage})
         source['retrieved_page_content'] = passage
         if result.retrieval.body_truncated:
@@ -715,8 +1294,49 @@ async def enrich_sources(retriever: PageRetriever, sources: list[dict], evidence
 
     pending = {}
     scheduled = set()
+    reference_id = f'{claim.claim_id}:primary_reference'
+
+    def follow_reference(result, parent):
+        url = result.retrieval.primary_reference_url
+        if (not url or not retriever.settings.reformulation_enabled or claim.importance != 'central'
+                or deadline-time.perf_counter() < .5
+                or any(item.evidence_id == reference_id or canonical_source_url(item.url) == url for item in evidence)):
+            return
+        index = len(sources)
+        host = url_host(url)
+        sources.append({'id': index + 1, 'title': 'Publisher-cited record', 'host': host,
+                        'url': url, 'snippet': '', 'source_verified': False})
+        evidence.append(Evidence(evidence_id=reference_id, provider='serper_search', kind='grounded_source',
+                                 title='Publisher-cited record', url=url, publisher=host,
+                                 role='uncertain', relevance='partial', stance='unknown',
+                                 retrieval_attempt_id=parent.retrieval_attempt_id))
+        exclusions[index] = 'retrieval_budget'
+        if trace:
+            trace('webpage_primary_reference', evidence_id=reference_id, parent_evidence_id=parent.evidence_id,
+                  **url_diagnostic(url))
+        start(index)
+
+    async def restore_or_retrieve(url, attempt_trace, snippet=''):
+        key = 'document:' + sha256(json.dumps([url, claim.text, claim.search_terms], ensure_ascii=False).encode()).hexdigest()
+        if checkpoint is not None and key in checkpoint:
+            saved = checkpoint[key]
+            return PageResult(DocumentRetrieval.model_validate(saved['retrieval']), saved['passage'])
+        # An archived copy is acceptable only when the claim names no time (stable facts).
+        result = await retriever.get(url, deadline=deadline, stage_budget=True, trace=attempt_trace, interested=interested,
+                                     allow_archive=not claim.time_reference or bool(claim.time_scope and claim.time_scope.kind == 'timeless'))
+        if checkpoint is not None and result.text is not None:
+            checkpoint[key] = {
+                'retrieval': result.retrieval.model_dump(mode='json'),
+                'passage': page_evidence(result.text, claim.text, retriever.settings.passage_chars, url,
+                                         search_query=claim.search_terms, snippet=snippet),
+            }
+            checkpoint.persist()
+        return result
 
     def start(index):
+        if not interested():
+            evidence[index].document_retrieval = DocumentRetrieval(status='not_selected', error_code='visit_skipped')
+            return
         if deadline <= time.perf_counter():
             evidence[index].document_retrieval = DocumentRetrieval(status='not_selected', error_code='retrieval_budget')
             return
@@ -725,8 +1345,8 @@ async def enrich_sources(retriever: PageRetriever, sources: list[dict], evidence
             trace(event, evidence_id=evidence[index].evidence_id, **fields)
 
         scheduled.add(index)
-        task = asyncio.create_task(retriever.get(sources[index]['url'], deadline=deadline, stage_budget=True,
-                                                trace=attempt_trace if trace else None))
+        task = asyncio.create_task(restore_or_retrieve(sources[index]['url'], attempt_trace if trace else None,
+                                                       sources[index].get('snippet') or ''))
         pending[task] = index
 
     for _ in range(target):
@@ -739,10 +1359,13 @@ async def enrich_sources(retriever: PageRetriever, sources: list[dict], evidence
             done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 result = task.result()
-                apply_result(pending.pop(task), result)
+                index = pending.pop(task)
+                await apply_result(index, result)
+                follow_reference(result, evidence[index])
                 successes += result.text is not None
                 budget_expired |= result.retrieval.error_code == 'retrieval_budget'
-            while candidate is not None and (successes + len(pending) < target or not pending):
+            while candidate is not None and (successes + len(pending) < target
+                                             or not pending and not retriever.settings.hybrid):
                 if budget_expired or time.perf_counter() >= deadline:
                     skip = 'retrieval_budget'
                 elif (len(terms & _terms(f"{sources[candidate]['title']} {sources[candidate]['snippet']}")) < 2
@@ -761,7 +1384,9 @@ async def enrich_sources(retriever: PageRetriever, sources: list[dict], evidence
         await asyncio.gather(*pending, return_exceptions=True)
 
     while candidate is not None:
-        evidence[candidate].document_retrieval = DocumentRetrieval(status='not_selected', error_code='retrieval_budget')
+        spare = retriever.settings.hybrid and successes >= target
+        evidence[candidate].document_retrieval = DocumentRetrieval(
+            status='not_selected', error_code='rank_or_claim_cap' if spare else 'retrieval_budget')
         candidate = next(remaining, None)
     ranked_indices = set(ranked)
     for index, (source, item) in enumerate(zip(sources, evidence, strict=True)):
@@ -773,6 +1398,8 @@ async def enrich_sources(retriever: PageRetriever, sources: list[dict], evidence
             item.document_retrieval = DocumentRetrieval(status=status, error_code=reason)
         source['search_snippet'] = source.pop('snippet')
         source['document_status'] = item.document_retrieval.status
+        if item.document_retrieval.error_code in GONE_PAGE_CODES:
+            source['page_gone'] = True  # the page no longer exists, so its search excerpt cannot be verified
         if trace:
             doc = item.document_retrieval
             trace('webpage_selection', evidence_id=item.evidence_id, **url_diagnostic(item.url),

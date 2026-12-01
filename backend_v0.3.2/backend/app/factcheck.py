@@ -10,15 +10,17 @@ from .providers import ProviderFailure, _valid_url
 class GoogleFactCheck:
     provider_id = 'google_factcheck'
 
-    def __init__(self, http: httpx.AsyncClient, api_key: str):
+    def __init__(self, http: httpx.AsyncClient, api_key: str, *, language=None):
         self.http = http
         self.api_key = api_key
+        self.language = language
 
-    async def search(self, query: str) -> tuple[FactCheckReview, ...]:
+    async def search(self, query: str, *, language: str | None = None) -> tuple[FactCheckReview, ...]:
+        language = language or self.language
         try:
             response = await self.http.get(
                 'https://factchecktools.googleapis.com/v1alpha1/claims:search',
-                params={'query': query, 'pageSize': 5},
+                params={'query': query, 'pageSize': 5, **({'languageCode': language} if language else {})},
                 headers={'x-goog-api-key': self.api_key},
             )
             response.raise_for_status()

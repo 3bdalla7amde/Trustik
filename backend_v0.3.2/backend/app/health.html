@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trustik backend status</title>
+<style>
+  :root { color-scheme: dark; --page:#121212; --surface:#1b1b1b; --line:#343434; --text:#fff; --muted:#bdbdbd;
+    --ok:#25f4ee; --warn:#ffc24b; --bad:#ff6583; }
+  *, *::before, *::after { box-sizing: border-box; }
+  body { margin: 0 auto; max-inline-size: 64rem; padding: 2rem clamp(1rem, 4vw, 2.5rem) 3rem; background: var(--page);
+    color: var(--text); font: 1rem/1.5 system-ui, sans-serif; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: .5rem 1rem; }
+  .brand { font-weight: 600; }
+  .live, .sub, dt, th { color: var(--muted); font-size: .875rem; }
+  h1 { margin: 1.5rem 0 .25rem; font-size: clamp(1.75rem, 5vw, 2.5rem); line-height: 1.15; text-wrap: balance; }
+  h2 { margin: 2.5rem 0 .75rem; font-size: 1.125rem; }
+  .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); } .off { color: var(--muted); }
+  ul.notes { list-style: none; margin: 1rem 0 0; padding: 0; display: grid; gap: .5rem; }
+  ul.notes li { background: var(--surface); border-radius: .5rem; padding: .75rem 1rem; }
+  ul.notes b { display: block; }
+  .scroll { overflow-x: auto; }
+  table { inline-size: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: start; padding: .6rem 1rem .6rem 0; border-block-end: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 500; white-space: nowrap; }
+  td:nth-child(3) { min-inline-size: 13rem; }
+  td:first-child { font-weight: 600; white-space: nowrap; }
+  td small { display: block; color: var(--muted); font-weight: 400; }
+  dl { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 1rem 2rem; }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  footer { margin-block-start: 2.5rem; color: var(--muted); font-size: .875rem; display: flex; gap: 1.5rem; flex-wrap: wrap; }
+  a { color: var(--ok); } a:focus-visible { outline: 2px solid var(--ok); outline-offset: 3px; }
+</style>
+</head>
+<body>
+<header><span class="brand">Trustik backend</span><span class="live" id="live">Loading</span></header>
+<main>
+  <h1 id="headline" aria-live="polite">Checking status</h1>
+  <p class="sub" id="subline"></p>
+  <ul class="notes" id="notes"></ul>
+  <h2>Services</h2>
+  <div class="scroll"><table>
+    <thead><tr><th>Service</th><th>State</th><th>Last hour</th><th>Typical answer time</th><th>Last answer</th></tr></thead>
+    <tbody id="services"></tbody></table></div>
+  <h2>Analyses</h2><dl id="jobs"></dl>
+  <h2>How verdicts are made</h2><dl id="policy"></dl>
+  <h2>Running version</h2><dl id="version"></dl>
+</main>
+<footer><a href="/health?format=json">Raw data (JSON)</a><span>Updates every 5 seconds</span></footer>
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, text, cls) => { const n = document.createElement(tag); if (text != null) n.textContent = text; if (cls) n.className = cls; return n; };
+const ago = iso => {
+  if (!iso) return 'None in the last hour';
+  const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
+  return s < 60 ? s + ' s ago' : s < 3600 ? Math.round(s / 60) + ' min ago' : Math.round(s / 3600) + ' h ago';
+};
+const duration = s => s < 60 ? Math.round(s) + ' s' : s < 3600 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1) + ' h';
+const CAUSES = { http_503: 'overloaded (503)', http_429: 'rate limit (429)', http_413: 'request too large (413)',
+  http_400: 'refused (400; Serper also sends this when credits run out)', http_401: 'key rejected (401)', http_403: 'key rejected (403)',
+  http_404: 'model not found (404)', network: 'network error' };
+const cause = key => CAUSES[key] ?? key.replaceAll('_', ' ');
+
+function service(d, id, name, purpose, configured) {
+  const r = d.recent_calls?.[id];
+  const row = { id, name, purpose, r, cls: 'ok', state: 'Ready' };
+  if (!configured) return { ...row, cls: 'off', state: 'No key' };
+  if (!r || !(r.succeeded + r.failed)) return { ...row, cls: 'off', state: 'Not used yet' };
+  const recent = r.last_ten ?? [];
+  const bad = recent.filter(x => x !== 'ok').length;
+  if (recent.length >= 2 && bad === recent.length) return { ...row, cls: 'bad', state: 'Failing' };
+  if (recent.length >= 3 && bad / recent.length >= .3) return { ...row, cls: 'warn', state: 'Unreliable' };
+  return row;
+}
+
+function notes(d, services) {
+  const out = [];
+  const add = (cls, title, text) => out.push({ cls, title, text });
+  if (d.mode !== 'live') add('warn', 'Test mode', 'Results are synthetic. Set TIKTRUST_MODE=live to analyze real videos.');
+  if (d.mode === 'live' && !d.gemini_claims_key_configured) add('bad', 'No Gemini key', 'Claims cannot be extracted. Add a key to .env and restart.');
+  if (d.mode === 'live' && !d.serper_key_configured) add('bad', 'No Serper key', 'Evidence cannot be searched. Add a key to .env and restart.');
+  if (d.runtime?.restart_needed?.length) add('warn', 'Restart needed', 'Changed since this backend started: ' + d.runtime.restart_needed.join(' and ') + '. The old version is still running.');
+  for (const s of services) {
+    if (!['bad', 'warn'].includes(s.cls)) continue;
+    const top = Object.entries(s.r.failures).sort((a, b) => b[1] - a[1])[0];
+    add(s.id === 'gemini' || s.id === 'serper' ? s.cls : 'warn', s.name + (s.cls === 'bad' ? ' is failing' : ' is unreliable'),
+      'Most common cause in the last hour: ' + (top ? cause(top[0]) : 'unknown') + '.');
+  }
+  if (d.crawl_enabled && d.runtime && !d.runtime.trafilatura) add('warn', 'Slow page reading', 'trafilatura is missing from this Python, so most pages will time out.');
+  if (d.mode === 'live' && !d.crawl_enabled) add('warn', 'Pages are not fetched', 'Verdicts rely on search snippets only.');
+  if (d.policy_mode === 'model') add('warn', 'Model mode', 'Gemini alone decides verdicts. Set POLICY_MODE=strict to require independent sources.');
+  return out;
+}
+
+function list(id, pairs) {
+  $(id).replaceChildren(...pairs.map(([k, v]) => { const box = el('div'); box.append(el('dt', k), el('dd', v)); return box; }));
+}
+
+let lastGood = null;
+function show(d) {
+  const services = [
+    service(d, 'gemini', 'Gemini', 'Extracts claims and judges evidence', d.gemini_claims_key_configured && d.gemini_checking_key_configured),
+    service(d, 'serper', 'Serper', 'Searches the web', d.serper_key_configured),
+    service(d, 'google_factcheck', 'Google Fact Check', 'Finds published fact-checks', d.google_factcheck_api_enabled),
+    ...(d.runtime?.backup_models ?? []).map(m => service(d, m.provider,
+      { groq: 'Groq', nvidia: 'NVIDIA', mistral: 'Mistral' }[m.provider] ?? m.provider, 'Backup: ' + m.model, true)),
+  ].filter((s, i, all) => all.findIndex(o => o.id === s.id) === i);
+  const issues = notes(d, services);
+  const worst = issues.some(n => n.cls === 'bad') ? 'bad' : issues.length ? 'warn' : 'ok';
+  const used = services.find(s => s.id === 'gemini')?.state !== 'Not used yet';
+  $('headline').textContent = worst === 'bad' ? 'Analyses will probably fail right now'
+    : worst === 'warn' ? 'Running, with ' + (issues.length === 1 ? 'one thing' : issues.length + ' things') + ' to look at'
+    : used ? 'Ready to analyze videos' : 'Running, not tried yet';
+  $('headline').className = worst;
+  document.title = { ok: 'Ready', warn: 'Attention', bad: 'Problem' }[worst] + ' · Trustik backend';
+  $('subline').textContent = worst === 'ok' && !used ? 'Keys are set, but no service has been called in the last hour.' : '';
+  $('notes').replaceChildren(...issues.map(n => { const li = el('li'); li.append(el('b', n.title, n.cls), el('span', n.text)); return li; }));
+  $('services').replaceChildren(...services.map(s => {
+    const tr = el('tr'), name = el('td', s.name), r = s.r;
+    name.append(el('small', s.purpose));
+    const calls = el('td', r ? r.succeeded + ' answered, ' + r.failed + ' failed' : 'No calls');
+    const detail = r && Object.entries(r.failures).map(([k, n]) => n + ' × ' + cause(k)).join(', ');
+    if (detail) calls.append(el('small', detail));
+    if (r?.cancelled) calls.append(el('small', r.cancelled + ' stopped (timed out, or another model answered first)'));
+    tr.append(name, el('td', s.state, s.cls), calls, el('td', r?.median_seconds != null ? r.median_seconds.toFixed(1) + ' s' : '–'), el('td', ago(r?.last_success)));
+    return tr;
+  }));
+  const q = d.queue.states;
+  list('jobs', [['Running now', (q.running ?? 0) + ' of ' + d.queue.capacity], ['Waiting', (q.queued ?? 0) + (q.retry_wait ?? 0)],
+    ['Completed', q.completed ?? 0], ['Partly completed', q.partial ?? 0], ['Failed', q.failed ?? 0], ['Ran out of time', q.expired ?? 0]]);
+  const need = d.runtime?.required_sources;
+  list('policy', [
+    ['Decision', d.policy_mode === 'strict' ? 'Independent sources decide' : 'Gemini decides'],
+    ['Sources needed', need ? need.standard + ' (health: ' + need.health + ')' : '–'],
+    ['Counts as evidence', d.verdict_switches.evidence_mode === 'passage_only' ? 'Fetched pages only' : 'Pages and search snippets'],
+    ['Publisher allowlist', d.source_verification_enabled ? 'On' : 'Off'],
+    ['Sources checked per claim', d.runtime ? d.runtime.sources_per_claim.standard + ' (health: ' + d.runtime.sources_per_claim.health + ')' : '–'],
+    ['Google Scholar', d.verdict_switches.scholar_enabled ? 'On for health and science' : 'Off'],
+    ['Model randomness', d.runtime?.temperature == null ? 'Model default' : 'Temperature ' + d.runtime.temperature],
+    ['Backup starts after', d.runtime?.hedge_seconds ? d.runtime.hedge_seconds + ' s' : 'A failure or timeout']]);
+  list('version', [['Model', d.gemini_model], ['Mode', d.mode], ['Running for', d.runtime ? duration(d.runtime.uptime_seconds) : '–'],
+    ['Extraction prompt', d.build.prompts?.extraction ?? '–'], ['Checking prompt', d.build.prompts?.passage ?? '–'],
+    ['Verdict rules', d.build.policy ?? '–'], ['Python', d.runtime?.python ?? '–'], ['Code', String(d.build.backend_source_sha256 ?? '').slice(0, 10)]]);
+}
+
+async function refresh() {
+  try {
+    const response = await fetch('/health?format=json', { cache: 'no-store', signal: AbortSignal.timeout(4000) });
+    if (!response.ok) throw new Error();
+    show(await response.json());
+    lastGood = new Date();
+    $('live').textContent = 'Updated ' + lastGood.toLocaleTimeString();
+  } catch {
+    $('headline').textContent = 'The backend is not answering';
+    $('headline').className = 'bad';
+    document.title = 'Offline · Trustik backend';
+    $('subline').textContent = 'Start it again in its terminal.' + (lastGood ? ' The details below are from ' + lastGood.toLocaleTimeString() + '.' : '');
+    $('live').textContent = 'Not connected';
+  }
+}
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 5000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+</script>
+</body>
+</html>

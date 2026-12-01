@@ -1,0 +1,2 @@
+# Optional bounded extraction of public, text-based PDF evidence.
+pypdf>=6,<7

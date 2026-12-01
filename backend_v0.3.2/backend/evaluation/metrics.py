@@ -76,6 +76,16 @@ def _paired_rows(dataset: AnnotationDataset, run: PredictionRun, alignments: Ali
         yield gold, prediction, pairs
 
 
+def wilson_interval(numerator: int, denominator: int, z: float = 1.96) -> list[float] | None:
+    """95% Wilson score interval; honest for the small samples a demo benchmark has."""
+    if not denominator:
+        return None
+    p = numerator / denominator
+    centre = (p + z * z / (2 * denominator)) / (1 + z * z / denominator)
+    half = z * ((p * (1 - p) / denominator + z * z / (4 * denominator ** 2)) ** 0.5) / (1 + z * z / denominator)
+    return [round(max(0.0, centre - half), 4), round(min(1.0, centre + half), 4)]
+
+
 def _ratio(numerator: int, denominator: int) -> dict:
     return {
         "numerator": numerator,
@@ -154,6 +164,10 @@ def _measure(rows) -> dict:
         "badge_precision": _ratio(badge_correct.total(), badge_scored.total()),
         "badge_precision_by_label": {
             label: _ratio(badge_correct[label], badge_scored[label]) for label in sorted(DECISIVE_BADGES)
+        },
+        "badge_precision_wilson_95": {
+            "all": wilson_interval(badge_correct.total(), badge_scored.total()),
+            **{label: wilson_interval(badge_correct[label], badge_scored[label]) for label in sorted(DECISIVE_BADGES)},
         },
         "badges_with_unknown_gold": counts["unscorable_badges"],
         "abstention_rate": _ratio(counts["abstained"], counts["usable_videos"]),

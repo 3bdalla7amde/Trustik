@@ -142,7 +142,7 @@ async def test_social_snippets_never_enter_checking_inputs(mode, crawl_enabled, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('override,deadline_ms,expected', [(None, 45000, 5), (12, 45000, 5), (2, 45000, 2), (5, 1000, 1)])
+@pytest.mark.parametrize('override,deadline_ms,expected', [(None, 45000, 10), (12, 45000, 12), (25, 90000, 20), (2, 45000, 2), (5, 1000, 1)])
 async def test_shared_stage_deadline_is_capped_and_bounded_by_analysis(monkeypatch, override, deadline_ms, expected):
     from app import service
 
@@ -155,7 +155,7 @@ async def test_shared_stage_deadline_is_capped_and_bounded_by_analysis(monkeypat
     crawl_settings = CrawlSettings(enabled=True, **({} if override is None else {'stage_budget_seconds': override}))
     assert crawl_settings.timeout_seconds == 5
     if override is None:
-        assert crawl_settings.stage_budget_seconds == 5
+        assert crawl_settings.stage_budget_seconds == 10
 
     def providers(request):
         if request.url.host == 'google.serper.dev':
@@ -296,7 +296,7 @@ async def test_public_redirects_are_revalidated_and_connections_pin_ip_and_tls_n
     (200, {'Content-Type': 'application/pdf'}, b'', 'unsupported_content'),
     (200, {'Content-Encoding': 'gzip'}, b'', 'unsupported_content'),
 ])
-async def test_failure_status_and_failed_results_are_not_cached(status, headers, body, expected):
+async def test_only_access_denials_receive_temporary_negative_caching(status, headers, body, expected):
     requests = []
 
     def transport(request):
@@ -309,7 +309,7 @@ async def test_failure_status_and_failed_results_are_not_cached(status, headers,
         for _ in range(2):
             page = await retriever.get(MINUTES['url'], deadline=time.perf_counter() + 3)
             assert page.text is None and page.retrieval.status == expected and page.retrieval.error_code
-        assert len(requests) == 2
+        assert len(requests) == (1 if status == 403 else 2)
     finally:
         await retriever.close()
 
@@ -580,9 +580,9 @@ async def test_crawl_budget_preserves_every_snippet_and_corroboration(scenario):
             assert stats['webpages_retrieved'] == 3
             assert items[0]['source_provenance']['independence_group'] == items[1]['source_provenance']['independence_group']
     else:
-        # One fetched page plus a quote-verified snippet settles the claim; snippets alone never do.
-        assert output['video_assessment']['label'] == ('trusted' if scenario == 'slow' else 'unverified')
-        assert bool(assessment['supporting_evidence_ids']) == (scenario == 'slow')
+        # One fetched page plus a verified snippet settles the claim. So do three independent verified snippets.
+        assert output['video_assessment']['label'] == 'trusted'
+        assert len(assessment['supporting_evidence_ids']) == (2 if scenario == 'slow' else 3)
         if scenario == 'slow':
             assert slow_cancelled.is_set()
             assert stats['webpages_retrieved'] == stats['retrieval_failures'] == stats['webpages_skipped_due_to_budget'] == 1

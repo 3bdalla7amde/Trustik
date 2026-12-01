@@ -140,7 +140,7 @@ async def test_only_evidence_about_the_claim_period_can_qualify(mode, crawl, pol
             claim = data['claims'][0]
             assert claim['claim_period'] == (None if expected == 'unknown_claim_period' else {'start': EVENT, 'end': EVENT})
             assert claim['sources'][0]['published_date'] == '2026-11-19'
-            assert claim['sources'][0]['evidence_retrieved_at']
+            assert 'evidence_retrieved_at' not in claim['sources'][0]  # kept in the record, not sent to the model
             if crawl:
                 assert claim['sources'][0]['page_published_date'] == '2026-11-20'
             result = context_reply(prompt, stance=direction)
@@ -206,3 +206,94 @@ def test_export_adapter_uses_old_and_new_metadata_with_no_views_or_invented_valu
     assert undated['context'] == {'description': ''}
     for req in (historical, modern, undated):
         AnalyzeRequest.model_validate(req)
+
+
+def test_the_extractors_resolved_dates_replace_phrase_parsing():
+    from app.models import ClaimDraft
+    from app.temporal import claim_period
+    base = {key: value for key, value in synthetic_claim('Forces entered Gaza.').items()}
+    spoken = {**base, 'time_reference': 'صباح تمنطعش نوفمبر', 'source_quote': 'صباح تمنطعش نوفمبر دخلت القوات'}
+    assert claim_period(spoken, '2026-11-21T10:00:00+00:00') == (True, None)  # the old parser cannot read it
+    scoped = {**spoken, 'time_scope': {'kind': 'event', 'start': '2026-11-18', 'end': '2026-11-18'}}
+    assert claim_period(ClaimDraft.model_validate(scoped).model_dump(), None) == (True, (date(2026, 11, 18),) * 2)
+    advert = {**spoken, 'time_reference': 'دلوقتي', 'time_scope': {'kind': 'timeless', 'start': None, 'end': None}}
+    assert claim_period(advert, '2026-11-21T10:00:00+00:00') == (False, None)
+    for bad in ({'kind': 'event', 'start': 'soon', 'end': None}, {'kind': 'event', 'start': '2026-11-20', 'end': '2026-11-01'}):
+        assert ClaimDraft.model_validate({**spoken, 'time_scope': bad}).time_scope.kind == 'unresolved'
+    for bad in ('yesterday', {'kind': 'someday'}, 5):
+        assert ClaimDraft.model_validate({**spoken, 'time_scope': bad}).time_scope is None
+
+
+@pytest.mark.parametrize('kind,reference,start,published_on,accepted', [
+    ('event', '18 November 2026', None, None, True),
+    ('event', 'November 2026', None, None, True),            # overlaps
+    ('event', None, '2026-11-19', None, True),               # reported a day later
+    ('event', None, '2026-11-10', '2026-11-19', False),      # a different event
+    ('event', None, '2025-11-18', None, False),
+    ('event', None, None, '2026-11-19', True),               # undated text, published after the event
+    ('event', None, None, '2025-01-01', False),              # published before it could have happened
+    ('event', None, None, None, False),                      # nothing ties it to the event
+    ('ongoing', None, None, None, True),
+    (None, 'November 2026', None, None, False),              # results without a scope keep the exact rule
+])
+def test_source_dates_exclude_only_real_conflicts(kind, reference, start, published_on, accepted):
+    day = date(2026, 11, 18)
+    source = {'snippet': f'Forces advanced, {reference or "officials said"}.', 'published_date': published_on}
+    timing = assess_timing((day, day), reference, source, PUBLISHED, kind=kind, event_start=start, event_end=start)
+    assert timing.counts is accepted
+
+
+@pytest.mark.parametrize('claim,quote,kept', [
+    ('The operation began on 18 November.', 'العملية بدات صباح تمنطعش نوفمبر', True),
+    ('More than 2 million people were affected.', 'اكتر من مليونين واحد اتأثروا', True),
+    ('It costs 25 dollars.', 'it costs twenty five dollars', True),
+    ('It costs 25 dollars.', 'it costs thirty dollars', False),
+    ('The price rose 30 percent.', 'السعر زاد', False),
+])
+def test_numbers_spoken_as_words_do_not_reject_the_claim(claim, quote, kept):
+    from app.service import validate_extraction
+    request = AnalyzeRequest.model_validate({**REQ, 'transcript': {**REQ['transcript'], 'text': quote}})
+    raw = {**EXTRACT, 'claims': [{**EXTRACT['claims'][0], 'text': claim, 'source_quote': quote}]}
+    result = validate_extraction(raw, request, 'a', 'gemini')
+    assert bool(result.claims) is kept
+    if not kept:
+        assert result.rejected_claims[0].detail.startswith('number_not_in_quote') and result.rejected_claims[0].text == claim
+
+
+@pytest.mark.parametrize('claim,quote,missing', [
+    ('القهوة بتقلل امتصاص الحديد حوالي 40%', 'تقلل امتصاص الحديد بنحو 39%', set()),
+    ('Coffee cuts absorption by 40%', 'absorption fell by 39%', {'40'}),          # stated as exact
+    ('Coffee cuts absorption by about 40%', 'absorption fell by up to 90%', {'40'}),
+    ('Coffee cuts absorption by about 40%', 'coffee cuts iron absorption', {'40'}),
+    ('Coffee cuts absorption by about 40%', 'absorption measured over 40 days', set()),
+    ('About 40% of 12 people', '39% of 30 people', {'12'}),
+    ('3 to 7 beats faster', 'women were 4.4 bpm higher', set()),
+    ('3 to 7 beats faster', 'women were 12 bpm higher', {'3', '7'}),
+    ('3 to 7 beats faster', 'women tend to be higher', {'3', '7'}),
+])
+def test_numbers_match_exactly_unless_the_claim_is_approximate_or_a_range(claim, quote, missing):
+    from app.grounding import unsupported_numbers
+    assert unsupported_numbers(claim, quote) == missing
+
+
+def test_a_nearly_exact_quote_is_anchored_to_the_real_transcript_words():
+    from app.providers import _anchor
+    text = 'يا جماعة صباح تمنطعش نوفمبر اعلن جيش الاحتلال بدء عملية عسكرية مركزة وسط قطاع غزة وبعدها حصل كلام تاني خالص'
+    quote = 'صباح 18 نوفمبر اعلن جيش الاحتلال بدء عملية عسكرية مركزة وسط قطاع غزة'
+    assert _anchor(text, quote, unique=True) == text[text.index('صباح'):text.index(' وبعدها')]
+    assert _anchor(text, 'صباح 18 نوفمبر اعلن وزير الصحة افتتاح مستشفى جديد وسط مدينة القاهرة') is None
+    assert _anchor(text, 'قطاع غزة الان') is None
+
+
+@pytest.mark.parametrize('url,expected', [
+    ('https://www.reuters.com/ar/world/UNYNFXQ3BY-2026-11-18/', '2026-11-18'),
+    ('https://www.aljazeera.net/news/2026/5/30/title', '2026-05-30'),
+    ('https://www.france24.com/ar/20261119-title', '2026-11-19'),
+    ('https://example.com/id/20269999-x', None),
+    ('https://example.com/page?date=2026-11-18', None),
+    ('https://example.com/920261118/x', None),
+    (None, None),
+])
+def test_news_urls_supply_a_publication_day(url, expected):
+    from app.temporal import url_day
+    assert url_day(url) == expected

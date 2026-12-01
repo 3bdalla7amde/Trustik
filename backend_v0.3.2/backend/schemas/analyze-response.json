@@ -16,7 +16,8 @@
             "central_claim_supported",
             "central_claim_contradicted",
             "misleading_context",
-            "secondary_claim_contradicted"
+            "secondary_claim_contradicted",
+            "conclusion_contradicted"
           ],
           "title": "Code",
           "type": "string"
@@ -509,6 +510,18 @@
           "default": null,
           "title": "Source Verification Enabled"
         },
+        "public_evidence_verified": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Public Evidence Verified"
+        },
         "policy_mode": {
           "anyOf": [
             {
@@ -642,6 +655,18 @@
           ],
           "default": null,
           "title": "Final Url"
+        },
+        "primary_reference_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Primary Reference Url"
         },
         "published_on": {
           "anyOf": [
@@ -1106,6 +1131,19 @@
           "default": null,
           "title": "Interpretation Note"
         },
+        "downgrade_reason": {
+          "anyOf": [
+            {
+              "maxLength": 80,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Downgrade Reason"
+        },
         "mock": {
           "default": false,
           "title": "Mock",
@@ -1265,6 +1303,17 @@
           ],
           "default": null,
           "title": "Evidence Retrieved At"
+        },
+        "accepted": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -1317,6 +1366,28 @@
           "title": "Search Query",
           "type": "string"
         },
+        "search_query_alt": {
+          "anyOf": [
+            {
+              "maxLength": 300,
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Search Query Alt"
+        },
+        "search_parts": {
+          "items": {
+            "$ref": "#/$defs/SearchPart"
+          },
+          "maxItems": 3,
+          "title": "Search Parts",
+          "type": "array"
+        },
         "assertion_status": {
           "enum": [
             "asserted",
@@ -1364,6 +1435,17 @@
         },
         "span": {
           "$ref": "#/$defs/Span"
+        },
+        "time_scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimeScope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -1679,7 +1761,8 @@
             {
               "enum": [
                 "literal",
-                "arabic_whitespace_v1"
+                "arabic_whitespace_v1",
+                "near_exact_v1"
               ],
               "type": "string"
             },
@@ -1712,7 +1795,8 @@
         "reason": {
           "enum": [
             "invalid_claim_text",
-            "unresolved_anchor"
+            "unresolved_anchor",
+            "ambiguous_scope"
           ],
           "title": "Reason",
           "type": "string"
@@ -1725,6 +1809,28 @@
           ],
           "title": "Importance",
           "type": "string"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "detail": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -2055,6 +2161,17 @@
           "title": "Label",
           "type": "string"
         },
+        "badge": {
+          "default": "none",
+          "enum": [
+            "trusted",
+            "misleading",
+            "misinformation",
+            "none"
+          ],
+          "title": "Badge",
+          "type": "string"
+        },
         "rationale": {
           "title": "Rationale",
           "type": "string"
@@ -2309,6 +2426,71 @@
           }
         }
       ]
+    },
+    "TimeScope": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "timeless",
+            "event",
+            "ongoing",
+            "unresolved"
+          ],
+          "type": "string"
+        },
+        "start": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "end": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "TimeScope",
+      "type": "object"
+    },
+    "SearchPart": {
+      "additionalProperties": false,
+      "description": "One separately searchable fact inside a claim. Steers retrieval only; the claim keeps one verdict.",
+      "properties": {
+        "part": {
+          "maxLength": 300,
+          "pattern": "\\S",
+          "type": "string",
+          "title": "Part"
+        },
+        "search_query": {
+          "maxLength": 300,
+          "pattern": "\\S",
+          "type": "string",
+          "title": "Search Query"
+        }
+      },
+      "required": [
+        "part",
+        "search_query"
+      ],
+      "title": "SearchPart",
+      "type": "object"
     }
   },
   "additionalProperties": false,

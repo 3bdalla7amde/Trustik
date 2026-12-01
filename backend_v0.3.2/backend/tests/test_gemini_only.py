@@ -65,8 +65,8 @@ def context_reply(prompt, *, covered=True, stance='support', source_ids=None):
 
 INTERPRET = {'stance': 'support', 'rationale': 'Two snippets support the claim.', 'source_ids': [1, 2]}
 HITS = [
-    {'link': 'https://example-one.org/a', 'title': 'Example One', 'snippet': 'First excerpt.'},
-    {'link': 'https://example-two.org/b', 'title': 'Example Two', 'snippet': 'Second excerpt.'},
+    {'link': 'https://example-one.org/a', 'title': 'Example One', 'snippet': 'The report measured a 20 percent increase in prevalence.'},
+    {'link': 'https://example-two.org/b', 'title': 'Example Two', 'snippet': 'An independent survey found prevalence rose by 20 percent.'},
 ]
 
 
@@ -227,7 +227,7 @@ async def test_live_search_and_gemini_use_separate_endpoints_and_credentials(sta
             assert req.headers['x-api-key'] == 'search-secret'
             assert 'Authorization' not in req.headers
             assert 'x-goog-api-key' not in req.headers
-            assert body == {'q': EXTRACT['claims'][0]['search_query'], 'num': 5}
+            assert body == {'q': EXTRACT['claims'][0]['search_query'], 'num': 8}
             assert REQ['transcript']['text'] not in body['q']
             return httpx.Response(200, json={'organic': HITS})
         assert req.url.host == 'generativelanguage.googleapis.com'
@@ -239,7 +239,7 @@ async def test_live_search_and_gemini_use_separate_endpoints_and_credentials(sta
             return httpx.Response(200, json=response(json.dumps(EXTRACT)))
         prompt = body['contents'][0]['parts'][0]['text']
         assert REQ['transcript']['text'] in prompt
-        assert 'First excerpt.' in prompt
+        assert HITS[0]['snippet'] in prompt
         return httpx.Response(200, json=response(json.dumps(context_reply(prompt, covered=covered, stance=stance))))
 
     app = create_app(cfg('live', gemini_api_key='gemini-secret', serper_api_key='search-secret'),
@@ -434,6 +434,12 @@ async def test_interpretation_timeout_preserves_search_results():
     assert o['pipeline_stages'][2]['status'] == 'timeout'
     assert o['pipeline_stages'][2]['error_code'] == 'gemini_timeout'
     assert len(o['claims'][0]['evidence']) == 2
+    interruptions = [call for call in o['telemetry']['calls'] if call.get('outcome') == 'transport_error']
+    assert [call['model_role'] for call in interruptions] == (
+        ['checking', 'extraction'] if o['telemetry']['retry_count'] else ['checking']
+    )
+    assert len({call['provider_attempt_id'] for call in interruptions}) == len(interruptions)
+    assert all(call['http_status'] is None for call in interruptions)
 
 
 @pytest.mark.asyncio
