@@ -71,8 +71,6 @@
       p.textContent = text;
       parent.append(p);
     };
-    const scope = globalThis.TikTrustAssessmentCopy.scope;
-    paragraph(panel, scope);
     paragraph(panel, result.explanation);
     if (result.reasons?.length) {
       const list = document.createElement('ul');
@@ -94,17 +92,6 @@
         list.append(item);
       }
       panel.append(list);
-    }
-    if (result.limitations?.length) {
-      const heading = document.createElement('p');
-      heading.textContent = 'Limitations';
-      const list = document.createElement('ul');
-      for (const limitation of result.limitations) {
-        const item = document.createElement('li');
-        item.textContent = limitation;
-        list.append(item);
-      }
-      panel.append(heading, list);
     }
     details.append(note, panel);
     root.append(style, details);

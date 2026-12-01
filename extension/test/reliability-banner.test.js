@@ -218,9 +218,7 @@ test('supported banner mounts beside the description and clears on a no-claims u
   assert.equal(disclosure.open, false);
   assert.equal(disclosure.children[0].tag, 'summary');
   assert.equal(disclosure.children[0].children[1].textContent, 'Trusted');
-  assert.match(disclosure.children[1].children[0].textContent, /covers the transcript/);
-  assert.equal(disclosure.children[1].children[1].textContent, 'The evidence supports the central claim.');
-  assert.equal(disclosure.children[1].children[3].children[0].textContent, 'Only transcript claims were checked.');
+  assert.equal(disclosure.children[1].children[0].textContent, 'The evidence supports the central claim.');
   assert.match(attached.style.cssText, /position:relative/);
   assert.equal(attached.style.top, undefined);
   assert.equal(events.has('scroll'), false);

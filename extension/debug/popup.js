@@ -416,7 +416,7 @@ function renderRows() {
       for (const stage of stages) errors.append(el('li', `${stage.provider}: ${stage.error_code}`));
       ancell.append(errors);
     }
-    if (an?.claims?.length || an?.uncertainty_notes?.length || an?.video_assessment?.limitations?.length) {
+    if (an?.claims?.length) {
       const details = disclosure(r.video_id, 'Claims and sources');
       for (const [index, claim] of (an.claims ?? []).entries()) {
         const block = el('div', null, 'claim-details');
@@ -455,11 +455,6 @@ function renderRows() {
           block.append(sourceDetails);
         }
         details.append(block);
-      }
-      for (const note of new Set([...(an.uncertainty_notes ?? []), ...(an.video_assessment?.limitations ?? [])])) {
-        const limitation = el('p', note, 'note');
-        limitation.dir = 'auto';
-        details.append(limitation);
       }
       ancell.append(details);
     }

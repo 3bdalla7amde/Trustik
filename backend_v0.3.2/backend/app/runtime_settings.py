@@ -67,6 +67,7 @@ GROUPS = {
         'EVIDENCE_MODE': Field('Counted evidence', 'evidence_mode', 'choice', 'snippet_allowed',
                                choices=('snippet_allowed', 'passage_only')),
         'MAIN_CLAIM_CAP': number('Main claims a badge depends on (0 = all central)', 'main_claim_cap', 2, 0, 5),
+        'POLICY_MODE': Field('Verdict decided by', 'policy_mode', 'choice', 'strict', choices=('strict', 'model')),
         'STRICTNESS': Field('Verdict strictness', 'strictness', 'choice', 'standard', choices=('standard', 'strict')),
         'GEMINI_MODEL': Field('Default Gemini model', 'gemini_model', 'model', Settings.gemini_model),
         'ARABIC_MODEL': Field('Arabic model override', 'arabic_model', 'model', ''),
