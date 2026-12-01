@@ -48,6 +48,22 @@ def url_host(url: str) -> str:
     return host if HOST_PATTERN.fullmatch(host) else ''
 
 
+FACT_CHECKERS = (
+    'snopes.com', 'politifact.com', 'factcheck.org', 'fullfact.org', 'factcheck.afp.com', 'factuel.afp.com',
+    'misbar.com', 'fatabyyano.net', 'leadstories.com', 'checkyourfact.com', 'africacheck.org', 'boomlive.in',
+    'logically.ai', 'factly.in', 'newschecker.in', 'teyit.org', 'maldita.es', 'correctiv.org', 'healthfeedback.org',
+    'sciencefeedback.co',
+)
+
+
+def is_fact_checker(url: str) -> bool:
+    """A dedicated fact-checking publisher or a news outlet's fact-check section."""
+    low = (url or '').casefold()
+    host = url_host(url) if url else ''
+    return (any(host == site or host.endswith('.' + site) for site in FACT_CHECKERS)
+            or any(mark in low for mark in ('/fact-check', '/factcheck', '/fact_check')))
+
+
 def is_social_url(url: str) -> bool:
     host = url_host(url)
     if host.startswith('translate.google.') or host in {'google.com', 'www.google.com'} and '/goto?' in url:

@@ -112,3 +112,14 @@ def test_years_in_the_quote_date_a_historical_source(quote, counts):
     timing = assess_timing((date(1503, 1, 1), date(1519, 12, 31)), None, {'snippet': quote}, None, kind='event',
                            role='support', quote=quote)
     assert timing.counts is counts
+
+
+@pytest.mark.parametrize('claim,quote,same', [
+    ('احنا 120 مليون مصري', 'احنا 120,000,000 واحد مصري', {'120'}),  # scale word vs digits
+    ('cost 35 million dollars', 'cost $35,000,000', {'35'}),
+    ('cost 35 million', 'cost 34,000,000', set()),                 # a different value
+    ('built in 1925', 'built in 1930', set()),                     # plain numbers and years stay exact
+])
+def test_scaled_figures_match_the_same_value_written_out(claim, quote, same):
+    from app.grounding import same_value_numbers
+    assert same_value_numbers(claim, quote) == same

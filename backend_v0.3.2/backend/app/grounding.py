@@ -73,6 +73,34 @@ def spoken_quantities(text):
     return found
 
 
+SCALE_WORDS = ((r'\s*(?:billion|bn\b|مليار|مليارات)', 1e9), (r'\s*(?:million|mn\b|مليون|ملايين)', 1e6),
+               (r'\s*(?:thousand|الف|ألف|آلاف|الاف)', 1e3))
+
+
+def _scaled_values(text):
+    """(raw, value) for each number; "120 مليون" is 1.2e8 and "120,000,000" is 1.2e8."""
+    found = []
+    for match in re.finditer(r'(?<![\w.,])\d+(?:[.,]\d+)*', text):
+        raw = match.group()
+        try:
+            grouped = re.fullmatch(r'\d{1,3}(?:,\d{3})+', raw)
+            number = float(raw.replace(',', '') if grouped else raw.replace(',', '.'))
+        except ValueError:
+            continue
+        scale = next((factor for pattern, factor in SCALE_WORDS if re.match(pattern, text[match.end():])), 1)
+        found.append((raw, number * scale, scale))
+    return found
+
+
+def same_value_numbers(claim, quote):
+    """Claim numbers whose value the quote states in another written form (scale word or digit grouping)."""
+    claim, quote = normalize(claim), normalize(quote)
+    stated = [value for _, value, _ in _scaled_values(quote)]
+    # Only a figure with a scale word: a plain number or a year must still match digit for digit.
+    return {raw for raw, value, scale in _scaled_values(claim)
+            if scale > 1 and any(abs(value - other) <= 0.005 * value for other in stated)}
+
+
 def has_arabic_number_word(text):
     words = {word.removeprefix('و').removeprefix('ال') for word in
              re.findall(r'[^\W\d_]+', normalize(text).translate(str.maketrans('أإآٱ', 'اااا')))}

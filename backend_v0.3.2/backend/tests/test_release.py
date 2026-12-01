@@ -111,8 +111,8 @@ def test_stricter_policy_threshold_invalidates_cached_results():
 
     request = AnalyzeRequest.model_validate(REQ)
     assert AnalysisJobs(cfg()).key(request, ()) != AnalysisJobs(cfg(min_independent_web_sources=3)).key(request, ())
-    with pytest.raises(ValueError, match='at least 2'):
-        cfg(min_independent_web_sources=1)
+    with pytest.raises(ValueError, match='at least 1'):  # one source allowed (owner decision 2026-11-27)
+        cfg(min_independent_web_sources=0)
 
 
 @pytest.mark.asyncio

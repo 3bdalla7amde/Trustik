@@ -1239,6 +1239,50 @@ def _enough_page_candidates(evidence: list[Evidence], claim: ExtractedClaim, ter
     return False
 
 
+SECOND_LOOK_SKIPS = {'rank_or_claim_cap', 'snippets_sufficient', 'sufficient_page_candidates', 'insufficient_term_match',
+                     'same_site', 'retrieval_budget'}
+
+
+async def open_more_pages(retriever: PageRetriever, sources: list[dict], evidence: list[Evidence],
+                          claim: ExtractedClaim, deadline: float, *, limit: int = 3, interested=lambda: True) -> int:
+    """Second look: open the best pages the first pass skipped (page cap, budget, snippets judged enough).
+    Returns the number of pages read."""
+    skipped = [index for index, item in enumerate(evidence)
+               if item.provider == 'serper_search' and item.document_retrieval is not None
+               and item.document_retrieval.status == 'not_selected'
+               and item.document_retrieval.error_code in SECOND_LOOK_SKIPS]
+    if not skipped or deadline <= time.perf_counter():
+        return 0
+    view = [{**sources[index], 'snippet': sources[index].get('search_snippet') or sources[index].get('snippet') or ''}
+            for index in skipped]
+    order = rank_hybrid_pages(view, claim, limit, {})
+    if not order:  # nothing shares the claim's words: take the search engine's order
+        order = list(range(min(limit, len(view))))
+    allow_archive = not claim.time_reference or bool(claim.time_scope and claim.time_scope.kind == 'timeless')
+
+    async def read(index):
+        source, item = sources[index], evidence[index]
+        result = await retriever.get(source['url'], deadline=deadline, stage_budget=True, interested=interested,
+                                     allow_archive=allow_archive)
+        item.document_retrieval = result.retrieval
+        source['document_status'] = result.retrieval.status
+        if result.text is None:
+            return 0
+        passage = page_evidence(result.text, claim.text, retriever.settings.passage_chars, source['url'],
+                                search_query=claim.search_terms, snippet=source.get('search_snippet') or '')
+        item.document_retrieval = result.retrieval.model_copy(update={'passage': passage})
+        source['retrieved_page_content'] = passage
+        if result.retrieval.body_truncated:
+            source['page_body_truncated'] = True
+        if result.retrieval.final_url != source['url']:
+            source['document_url'] = result.retrieval.final_url
+        source['page_published_date'] = result.retrieval.published_on
+        source['evidence_retrieved_at'] = result.retrieval.retrieved_at
+        return 1
+
+    return sum(await asyncio.gather(*(read(skipped[k]) for k in order[:limit])))
+
+
 async def enrich_sources(retriever: PageRetriever, sources: list[dict], evidence: list[Evidence],
                          claim: ExtractedClaim, registry: SourceRegistry | None, deadline: float,
                          *, minimum: int, prefer_known: bool, trace=None, interested=lambda: True,

@@ -120,16 +120,16 @@ def test_page_selection_keeps_one_place_for_each_language():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('enabled,searches', [(True, 2), (False, 2)])
-async def test_second_language_replaces_the_reworded_retry(enabled, searches):
-    """A weak first result costs one extra search either way: the other language, or the reworded query."""
+@pytest.mark.parametrize('enabled,searches', [(True, 3), (False, 2)])
+async def test_reworded_retry_runs_when_neither_language_states_the_claim(enabled, searches):
+    """An unhelpful other-language search no longer cancels the reworded retry (owner decision 2026-11-27)."""
     crawl = CrawlSettings(enabled=True, reformulation_enabled=True)
     claim = {**CLAIM, 'text': 'القهوة تقلل امتصاص الحديد بشكل كبير مع الأكل النباتي', 'search_query': 'حديد نباتي قهوة'}
     output, seen = await run(claim, enabled=enabled, checking_mode='passage', crawl=crawl)
     stages = {stage['stage_id'] for stage in output['pipeline_stages']}
     assert len(seen['web']) == searches
     assert ('grounded_search_alt_0' in stages) is enabled
-    assert ('grounded_search_reformulated_0' in stages) is not enabled
+    assert 'grounded_search_reformulated_0' in stages
 
 
 def test_setting_is_off_unless_enabled(monkeypatch):

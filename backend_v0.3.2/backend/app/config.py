@@ -31,6 +31,7 @@ class CrawlSettings:
     pdf_enabled: bool = False
     negative_ttl_seconds: int = 60
     reformulation_enabled: bool = False
+    second_look_enabled: bool = False  # inconclusive central claims: open skipped pages or search again, check again
     open_apis_enabled: bool = False  # Wikipedia / PubMed / Europe PMC interfaces before page download
     open_api_contact: str = ''  # e-mail or URL sent in the User-Agent, as Wikimedia and NCBI ask
     wayback_enabled: bool = False  # archived copy for claims without a time reference
@@ -61,7 +62,7 @@ class CrawlSettings:
         extractor = get('CRAWL_EXTRACTOR', cls.extractor).strip().lower()
         return cls(
             hybrid=mode == 'hybrid',
-            extractor='trafilatura' if mode == 'hybrid' and extractor == 'auto' else extractor,
+            extractor=extractor,  # auto: trafilatura, then Crawl4AI when it reads nothing (hybrid included)
             enabled=get('CRAWL_ENABLED', 'false').strip().lower() in {'true', 'yes', '1', 'on'},
             pages_per_claim=int(get('CRAWL_PAGES_PER_CLAIM', str(cls.pages_per_claim))),
             timeout_seconds=float(get('CRAWL_TIMEOUT_SECONDS', str(cls.timeout_seconds))),
@@ -75,6 +76,7 @@ class CrawlSettings:
             pdf_enabled=get('CRAWL_PDF_ENABLED', '').lower() == 'true',
             negative_ttl_seconds=max(0, min(600, int(get('CRAWL_NEGATIVE_TTL_SECONDS', '60')))),
             reformulation_enabled=get('CRAWL_REFORMULATION_ENABLED', 'true').lower() == 'true',
+            second_look_enabled=get('SECOND_LOOK_ENABLED', 'false').strip().lower() in {'true', 'yes', '1', 'on'},
             open_apis_enabled=get('OPEN_APIS_ENABLED', 'true').strip().lower() != 'false',
             open_api_contact=get('OPEN_API_CONTACT', '').strip()[:120],
             wayback_enabled=get('WAYBACK_ENABLED', 'true').strip().lower() != 'false',
@@ -169,6 +171,7 @@ class Settings:
     serper_api_keys: tuple[str, ...] = ()  # every configured key in order; a key out of credits is skipped
     parallel_lookups: int = 3
     gemini_thinking_level: str = ""   # optional: minimal|low|medium|high (Gemini 3); empty = model default
+    gemini_extraction_thinking_level: str = ""  # claim extraction only; empty = GEMINI_THINKING_LEVEL
     gemini_temperature: float | None = None  # optional; Google recommends leaving Gemini 3 at its default
     gemini_seed: int | None = None  # optional fixed sampling seed for repeatable runs
     gemini_max_output_tokens: int = 16384  # includes thinking; 8,192 could cut off a long evidence review
@@ -187,6 +190,7 @@ class Settings:
     strictness: str = 'standard'  # or strict: one more independent source for every central claim
     main_claim_cap: int = 0  # only this many central claims must be confirmed for a badge; 0 = all of them
     bilingual_search_enabled: bool = False  # general claims are also searched in the other language (Arabic/English)
+    debunk_search_enabled: bool = False  # one extra search per central claim aimed at refutations
     search_parts_enabled: bool = False  # each fact inside a compound claim gets its own web search; one verdict per claim
     scholar_enabled: bool = False  # Google Scholar via Serper for health/science claims (on by default from .env)
     gemini_claims_api_key: str = ""
@@ -212,8 +216,8 @@ class Settings:
             raise ValueError('STRICTNESS must be standard or strict')
         if not 0 <= self.main_claim_cap <= 5:
             raise ValueError('MAIN_CLAIM_CAP must be 0 (no cap) to 5')
-        if self.min_independent_web_sources < 2:
-            raise ValueError('MIN_INDEPENDENT_WEB_SOURCES must be at least 2')
+        if self.min_independent_web_sources < 1:
+            raise ValueError('MIN_INDEPENDENT_WEB_SOURCES must be at least 1')
         if self.checking_mode not in {'baseline', 'passage'}:
             raise ValueError('CHECKING_MODE must be baseline or passage')
         if self.checking_mode == 'passage':
@@ -337,6 +341,7 @@ class Settings:
             main_claim_cap=int(get('MAIN_CLAIM_CAP', '0') or 0),
             bilingual_search_enabled=get('BILINGUAL_SEARCH_ENABLED', 'false').strip().lower() in {'true', 'yes', '1', 'on'},
             search_parts_enabled=get('SEARCH_PARTS_ENABLED', 'false').strip().lower() in {'true', 'yes', '1', 'on'},
+            debunk_search_enabled=get('DEBUNK_SEARCH_ENABLED', 'false').strip().lower() in {'true', 'yes', '1', 'on'},
             scholar_enabled=get('SCHOLAR_ENABLED', 'true').strip().lower() != 'false',
             checking_provider=get('CHECKING_MODEL_PROVIDER', '').strip().lower(),
             checking_model=get('CHECKING_MODEL', '').strip(),
@@ -377,6 +382,7 @@ class Settings:
                 if key)),
             parallel_lookups=max(1, min(4, int(get('MAX_PARALLEL_LOOKUPS', '3')))),
             gemini_thinking_level=get('GEMINI_THINKING_LEVEL', '').strip().lower(),
+            gemini_extraction_thinking_level=get('GEMINI_EXTRACTION_THINKING_LEVEL', '').strip().lower(),
             gemini_temperature=float(environ['GEMINI_TEMPERATURE']) if get('GEMINI_TEMPERATURE', '').strip() else None,
             gemini_seed=int(environ['GEMINI_SEED']) if get('GEMINI_SEED', '').strip() else None,
             gemini_max_output_tokens=max(1024, min(65536, int(get('GEMINI_MAX_OUTPUT_TOKENS', '16384')))),

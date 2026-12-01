@@ -16,14 +16,14 @@ from .models import (VERSION,AnalyzeRequest,AnalyzeResponse,Claim,FactCheck,Evid
 from .policy import PASSAGE_RULE_VERSION, RULE_VERSION, assess_claim, assess_video, is_high_risk, main_claim_ids, required_sources
 from .providers import PASSAGE_PROMPT_VERSION, PROMPT_VERSION, ProviderFailure, ReasoningProvider, SearchProvider, _anchor
 from .providers import SearchHit
-from .models import FactCheckReview
+from .models import DocumentRetrieval, FactCheckReview
 from .factcheck import GoogleFactCheck
 from .temporal import claim_period, scope_digits
 from .reasoning import ModelStage, transcript_route
-from .crawl import PageRetriever, enrich_sources, quote_normalization, url_diagnostic, _terms, _covers_proposition
-from .sources import canonical_source_url, is_social_url, source_domain, url_host
+from .crawl import PageRetriever, enrich_sources, open_more_pages, quote_normalization, url_diagnostic, _terms, _covers_proposition
+from .sources import canonical_source_url, is_fact_checker, is_social_url, source_domain, url_host
 from .grounding import (MEASURES, POPULATIONS, SCOPES, facets, normalize, quantities, consistency,
-                        has_arabic_number_word, spoken_quantities)
+                        has_arabic_number_word, same_value_numbers, spoken_quantities)
 from .telemetry import analysis_context, model_call_context
 
 
@@ -41,6 +41,37 @@ def verified_span(text:str,quote:str)->Span|None:
                 end_char=len(text[:pos+len(quote)].encode('utf-16-le'))//2)
 
 
+STITCH_GAP = 300   # characters allowed between the two halves of a stitched quote
+WIDEN_CHARS = 60   # how far past a quote its claim number may be found
+
+
+def _stitched(transcript: str, quote: str) -> str | None:
+    """A quote the model joined from two nearby transcript passages: the span covering both halves, in order."""
+    words = quote.split()
+    if len(words) < 6:
+        return None
+    for cut in range(3, len(words) - 2):  # each half keeps at least three words
+        first = _anchor(transcript, ' '.join(words[:cut]), unique=True)
+        second = first and _anchor(transcript, ' '.join(words[cut:]), unique=True)
+        if not second:
+            continue
+        start, end = transcript.find(first), transcript.find(second)
+        if 0 <= start < end and end - (start + len(first)) <= STITCH_GAP:
+            return transcript[start:end + len(second)]
+    return None
+
+
+def _widened(transcript: str, quote: str, missing: set[str]) -> str | None:
+    """The quote extended by a few words on either side when that brings in the claim's missing numbers."""
+    at = transcript.find(quote)
+    if at < 0:
+        return None
+    start = transcript.rfind(' ', 0, max(0, at - WIDEN_CHARS)) + 1
+    end = transcript.find(' ', at + len(quote) + WIDEN_CHARS)
+    window = transcript[start:end if end >= 0 else len(transcript)].strip()
+    return window if missing <= quantities(window) | spoken_quantities(window) else None
+
+
 def validate_extraction(raw: dict, req: AnalyzeRequest, analysis_id: str, provider: str) -> ExtractionResult:
     draft = ExtractionDraft.model_validate(raw)
     transcript = req.transcript.text
@@ -55,16 +86,20 @@ def validate_extraction(raw: dict, req: AnalyzeRequest, analysis_id: str, provid
             continue
         # A caption repeats a phrase (a hook said again at the end): the words are still the speaker's own,
         # so a repeated quote is anchored at its first occurrence instead of costing the claim.
-        quote = _anchor(transcript, item.source_quote, unique=True) or _anchor(transcript, item.source_quote)
+        quote = (_anchor(transcript, item.source_quote, unique=True) or _anchor(transcript, item.source_quote)
+                 or _stitched(transcript, item.source_quote))
         if quote is None:
             rejected.append(RejectedClaim(candidate_index=index, reason='unresolved_anchor', importance=item.importance,
                                           text=text, detail='quote_not_in_transcript'))
             continue
         dates = scope_digits(item.model_dump())
-        unspoken = quantities(text) - quantities(quote) - quantities(dates) - spoken_quantities(quote)
+        unspoken = (quantities(text) - quantities(quote) - quantities(dates) - spoken_quantities(quote)
+                    - same_value_numbers(text, quote))
         # Captions often spell numbers out in Egyptian Arabic; digits in the claim are then expected.
         if has_arabic_number_word(quote):
             unspoken = set()
+        if unspoken and (wider := _widened(transcript, quote, unspoken)):
+            quote, unspoken = wider, set()
         conflict = consistency(text, quote, 'extract', ' '.join([dates, *(quantities(text) - unspoken)]))
         if unspoken or conflict:
             rejected.append(RejectedClaim(
@@ -475,6 +510,7 @@ class Analyzer:
 
         search_tasks = {}
         claim_sources = {}
+        second_looks = {}
         results_found = {}
 
         def crawl_trace(event, **fields):
@@ -559,6 +595,10 @@ class Analyzer:
                     searches.append(search_tasks[key])
                 part_queries = ([part.search_query for part in item.search_parts]
                                 if self.settings.search_parts_enabled else [])
+                if self.settings.debunk_search_enabled and item.importance == 'central' and item.assertion_status == 'asserted':
+                    # Search for refutations on purpose: support-only searches rarely surface a debunk.
+                    suffix = ' حقيقة أم شائعة' if transcript_route(item.search_query, '') == 'ar' else ' fact check myth'
+                    part_queries.append(item.search_query[:300 - len(suffix)] + suffix)
                 part_tasks = [asyncio.create_task(run_stage(
                     f'grounded_search_part{k}_{i}', self.search.search_id,
                     lambda q=q: cached_search(self.search.search_id, q, lambda: self.search.search(q)),
@@ -582,11 +622,16 @@ class Analyzer:
                 terms = set(normalized)
                 retry_urls = set()
                 retry_attempt = None
-                # A useful other-language search replaces the reworded retry.
-                if (self.page_retriever and self.settings.crawl.reformulation_enabled and not alt_hits
+                # Retry once when no result in either language states the claim: the same search without its
+                # numbers (exact figures narrow results to pages that repeat them), else the claim's own wording.
+                bare = ' '.join(word for word in (alt or query).split() if not quantities(word))
+                if bare and bare.casefold() not in {query.casefold(), (alt or '').casefold()}:
+                    revised_query = bare
+                if (self.page_retriever and self.settings.crawl.reformulation_enabled
                         and item.importance == 'central' and len(terms) >= 4 and
                         revised_query.casefold() != query.casefold() and deadline-time.perf_counter() > 8
-                        and hits is not None and not any(_covers_proposition(hit.title+' '+hit.snippet, terms) for hit in hits)):
+                        and hits is not None and not any(_covers_proposition(hit.title+' '+hit.snippet, terms)
+                                                         for hit in (*hits, *(alt_hits or ())))):
                     more, retry_attempt, _ = await run_stage(
                         f'grounded_search_reformulated_{i}', self.search.search_id,
                         lambda: cached_search(self.search.search_id, revised_query, lambda: self.search.search(revised_query)),
@@ -686,6 +731,37 @@ class Analyzer:
                         results_found[i] += scholar_count
                         add_hits(papers, item.search_query, scholar_attempt, start_index=web_count + 1)
                 claim_sources[cl.claim_id] = sources
+
+                async def second_look(follow_up=None):
+                    """Search the checker's follow-up query and open its best pages; without one, open the pages the
+                    first pass skipped, then search once more without numbers."""
+                    until = deadline - 3
+                    searched = {query.casefold(), (alt_query or '').casefold(), revised_query.casefold()}
+                    if not follow_up or follow_up.casefold() in searched:
+                        opened = await open_more_pages(self.page_retriever, sources, cl.evidence, item, until,
+                                                       interested=interested)
+                        if opened:
+                            return opened
+                    bare = ' '.join(word for word in (alt or query).split() if not quantities(word))
+                    again = (follow_up if follow_up and follow_up.casefold() not in searched
+                             else bare if bare and bare.casefold() not in searched else ' '.join(item.text.split())[:285])
+                    if again.casefold() in searched or until - time.perf_counter() < 4:
+                        return 0
+                    more, attempt, _ = await run_stage(
+                        f'grounded_search_second_look_{i}', self.search.search_id,
+                        lambda: cached_search(self.search.search_id, again, lambda: self.search.search(again)),
+                        search_times, len, optional=True)
+                    if not more:
+                        return 0
+                    first_new = len(sources)
+                    add_hits(more, again, attempt, start_index=101)  # ids past any first-pass source number
+                    for source, evidence in zip(sources[first_new:], cl.evidence[first_new:], strict=True):
+                        source['search_snippet'] = source.pop('snippet', '')
+                        evidence.document_retrieval = DocumentRetrieval(status='not_selected', error_code='rank_or_claim_cap')
+                    return await open_more_pages(self.page_retriever, sources, cl.evidence, item, until,
+                                                 interested=interested)
+
+                second_looks[cl.claim_id] = second_look
                 if (not sources and hits is not None and (not alt or alt_hits is not None)
                         and (not self.factcheck or not (all_reviews or error or alt_error))):
                     notes.append(f'{cl.claim_id}: search returned no usable sources.')
@@ -796,8 +872,72 @@ class Analyzer:
             'evidence_interpretation_video', self.checker.provider_id, check_evidence,
             interpretation_times, lambda result: len(result[1]), reasoner=self.checker,
         )
+        if (combined and self.settings.crawl.second_look_enabled and self.page_retriever
+                and deadline - time.perf_counter() > 10):
+            unsettled = [cl for cl, item in zip(claims, extracted, strict=True)
+                         if item.claim_id in main_ids and item.assertion_status == 'asserted'
+                         and cl.claim_id in second_looks and cl.claim_id in combined[1]
+                         and not (combined[1][cl.claim_id].interpretation.stance in {'support', 'contradict'}
+                                  and combined[1][cl.claim_id].direct)
+                         and not combined[1][cl.claim_id].core_supported]
+            if unsettled:
+                saved = {cl.claim_id: ([dict(source) for source in claim_sources[cl.claim_id]], list(cl.evidence))
+                         for cl in unsettled}
+                added = sum(await asyncio.gather(*(second_looks[cl.claim_id](combined[1][cl.claim_id].follow_up_query)
+                                                   for cl in unsettled)))
+                if self.event_log:
+                    self.event_log('second_look', analysis_id=analysis_id, claims=[cl.claim_id for cl in unsettled],
+                                   pages_read=added)
+                if added:
+                    for cl, item in zip(claims, extracted, strict=True):
+                        if cl.claim_id not in saved:
+                            continue
+                        kept = best_sources(claim_sources[cl.claim_id], cl.evidence, f'{item.text} {item.search_terms}',
+                                            source_cap)
+                        claim_sources[cl.claim_id][:] = [dict(claim_sources[cl.claim_id][index], id=number)
+                                                         for number, index in enumerate(kept, 1)]
+                        cl.evidence[:] = [cl.evidence[index] for index in kept]
+                    evaluation_input[:] = [
+                        {**item.model_dump(exclude={'search_query', 'search_query_alt', 'search_parts', 'asserted_evidence'}),
+                         'sources': claim_sources[item.claim_id]}
+                        for item in extracted
+                    ]
+                    again, _, _ = await run_stage(
+                        'evidence_interpretation_second_look', self.checker.provider_id, check_evidence,
+                        interpretation_times, lambda result: len(result[1]), reasoner=self.checker, optional=True,
+                    )
+                    if again:
+                        combined = again
+                    else:  # keep the first check, which numbered the sources as they were
+                        for cl in unsettled:
+                            claim_sources[cl.claim_id][:], cl.evidence[:] = saved[cl.claim_id]
         if combined:
             context_evaluation, interpretations = combined
+            for claim_id, review in list(interpretations.items()):
+                roles = [source.role for source in review.sources]
+                if review.interpretation.stance == 'contradict' and review.asserted and 'contradict' in roles and 'support' in roles:
+                    # Gemini weighed the pages and refutes the claim; a verified contradicting quote stands, and pages
+                    # that merely repeat the story no longer turn it into "mixed".
+                    review = interpretations[claim_id] = replace(review, sources=tuple(
+                        replace(source, role='uncertain', origin_group=None, downgrade='outweighed_by_contradiction')
+                        if source.role == 'support' else source for source in review.sources))
+                    notes.append(f'{claim_id}: the model refutes it; pages repeating the claim were outweighed.')
+                if review.interpretation.stance == 'mixed' and review.asserted:
+                    urls = {index + 1: source.get('url', '') for index, source in enumerate(claim_sources.get(claim_id, ()))}
+                    checker = {source.role for source in review.sources if is_fact_checker(urls.get(source.source_id, ''))}
+                    other = {source.role for source in review.sources if not is_fact_checker(urls.get(source.source_id, ''))}
+                    if checker == {'contradict'} and 'contradict' not in other:
+                        review = interpretations[claim_id] = replace(
+                            review, evidence_match='direct', rationale_stance='contradict',
+                            interpretation=replace(review.interpretation, stance='contradict'))
+                        notes.append(f'{claim_id}: fact-checkers refute it; supporting pages only repeat the story.')
+                roles = {source.role for source in review.sources}
+                if (review.core_supported and review.asserted and review.interpretation.stance == 'insufficient'
+                        and 'support' in roles and 'contradict' not in roles):
+                    interpretations[claim_id] = replace(
+                        review, evidence_match='direct', rationale_stance='support',
+                        interpretation=replace(review.interpretation, stance='support'))
+                    notes.append(f'{claim_id}: the main point is directly supported; a minor detail is unconfirmed.')
             central_ids = tuple(item.claim_id for item in extracted if item.importance == 'central')
             if set(context_evaluation.central_claim_ids) != set(central_ids):
                 centrality_conflict = CentralityConflict(

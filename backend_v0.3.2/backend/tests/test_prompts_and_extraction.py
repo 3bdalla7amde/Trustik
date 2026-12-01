@@ -97,7 +97,7 @@ async def test_optional_gemini_tuning_is_sent_only_when_configured():
 
 def test_extraction_prompt_excludes_belief_and_sweeping_opinion_but_keeps_scripture_attribution():
     from app.providers import EXTRACT_PROMPT, PROMPT_VERSION
-    assert PROMPT_VERSION == 'p27-2026-11-personal-facts'
+    assert PROMPT_VERSION == 'p31w-2026-11-rests-on'
     assert 'personal stories and experiences' in EXTRACT_PROMPT and 'not widely known' in EXTRACT_PROMPT
     assert 'sweeping' in EXTRACT_PROMPT and 'Faith, theology' in EXTRACT_PROMPT
     assert 'Torah' in EXTRACT_PROMPT and 'extract that attribution' in EXTRACT_PROMPT

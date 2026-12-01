@@ -169,7 +169,7 @@ async def test_main_claim_cap_only_forgives_unconfirmed_claims(cap, third, badge
 def test_settings_come_from_the_environment():
     env = {'RETRIEVAL_MODE': 'hybrid', 'MAIN_CLAIM_CAP': '3'}
     crawl = CrawlSettings.from_env(lambda key, default='': env.get(key, default))
-    assert crawl.hybrid and crawl.extractor == 'trafilatura'
+    assert crawl.hybrid and crawl.extractor == 'auto'  # Crawl4AI fallback kept in hybrid (owner 2026-11-27)
     assert Settings(crawl=crawl).retrieval_mode == 'hybrid' and Settings().main_claim_cap == 0
     with pytest.raises(ValueError):
         Settings(main_claim_cap=6)
