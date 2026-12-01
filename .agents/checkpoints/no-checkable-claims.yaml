@@ -1,8 +1,0 @@
-branch: fix/no-checkable-claims
-base: f8aef914df55548b74f33db154d4290f757758de
-scope: Suppress the feed banner when a video record or its analysis reports no_checkable_claims.
-backend: Existing endpoint already returns unassessed for zero extracted claims.
-verification:
-  extension: All 100 Node tests passed, including mounting a supported result and removing it on a legacy no-claim update.
-  backend: All 58 tests in test_gemini_only.py, test_policy_modes.py, and test_active_and_badges.py passed.
-next: Independent review, push the fix branch, and open a PR for owner review.
