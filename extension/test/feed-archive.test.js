@@ -31,9 +31,9 @@ test('Refresh archives the saved feed and creates a fresh file before clearing r
   const [idle, flush, archive, fresh, clear] = setupData.operations;
   assert.equal(idle, 'idle');
   assert.equal(flush, 'flush');
-  assert.match(archive.filename, /^TikTrust\/Archive\//);
+  assert.match(archive.filename, /^Trustik\/Archive\//);
   assert.deepEqual(archive.data, [{ video_id: '7000000000000000001' }]);
-  assert.match(fresh.filename, /^TikTrust\/Feeds\//);
+  assert.match(fresh.filename, /^Trustik\/Feeds\//);
   assert.deepEqual(fresh.data, []);
   assert.equal(clear, 'clear');
 });

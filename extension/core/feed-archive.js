@@ -34,8 +34,8 @@ export async function refreshFeed({ pipeline, store, downloads, sessions = null,
   await pipeline.idle(idleWaitMs);
   await store.flush();
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const oldFeed = `TikTrust/Archive/feed-${stamp}.json`;
-  const newFeed = `TikTrust/Feeds/feed-${stamp}.json`;
+  const oldFeed = `Trustik/Archive/feed-${stamp}.json`;
+  const newFeed = `Trustik/Feeds/feed-${stamp}.json`;
   await saveJson(downloads, oldFeed, store.all());
   await saveJson(downloads, newFeed, []);
   pipeline.reset?.(); // abandon in-flight work before the store is wiped

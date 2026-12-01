@@ -15,6 +15,21 @@ test('request has exactly the contract fields and one transcript', () => {
   assert.equal(req.client.time_to_transcript_ms, 12);
 });
 
+test('backend bearer token stays in the request header and redirects are refused', async () => {
+  const analyzer = createAnalyzer({
+    getSettings: () => sanitizeSettings({ backendUrl: 'http://127.0.0.1:8000', serverToken: 'fixture-authorization' }),
+    fetchImpl: async (_url, init) => {
+      assert.equal(init.headers.Authorization, 'Bearer fixture-authorization');
+      assert.equal(init.redirect, 'error');
+      assert.equal(init.body.includes('fixture-authorization'), false);
+      return Response.json(mockResponse(JSON.parse(init.body)));
+    },
+  });
+  assert.equal((await analyzer.analyze(structuredClone(rec))).status, 'completed');
+  assert.equal(sanitizeSettings({ backendUrl: 'http://example.org' }).backendUrl, '');
+  assert.equal(sanitizeSettings({ backendUrl: 'https://example.org/?token=fixture' }).backendUrl, '');
+});
+
 test('checkResponse guards request/video echo and rejects any non-contract fact-check state', () => {
   const req = { request_id: 'r1', video_id: '7000000000000000001' };
   assert.equal(checkResponse(mockResponse(req), req), null);
@@ -169,11 +184,13 @@ test('client retries a connection failure once after 10 seconds', async () => {
   const waits = [];
   const progress = [];
   let calls = 0;
+  const submissions = [];
   const client = createAnalyzer({
     getSettings: settings,
     sleepImpl: async ms => waits.push(ms),
     onProgress: (_record, value) => progress.push(value?.phase),
     fetchImpl: async (_url, init) => {
+      submissions.push(init.body);
       if (++calls === 1) throw new TypeError('offline');
       return new Response(JSON.stringify(mockResponse(JSON.parse(init.body))));
     },
@@ -183,6 +200,7 @@ test('client retries a connection failure once after 10 seconds', async () => {
   assert.deepEqual(waits, [10000]);
   assert.deepEqual(progress, ['retry_wait', 'retrying', undefined]);
   assert.equal(calls, 2);
+  assert.equal(submissions[0], submissions[1]);
 });
 
 test('client does not repeat the backend automatic retry', async () => {
@@ -234,6 +252,63 @@ test('a single dropped poll does not discard a running backend job; the server p
   const failed = await failing.analyze(rec);
   assert.equal(failed.status, 'failed');
   assert.equal(failed.error.retryable, true);
+});
+
+test('a persisted durable handle resumes with one result wait and no duplicate POST', async () => {
+  const video = structuredClone(rec);
+  const jobId = 'd'.repeat(32);
+  const requestId = 'req_durable_001';
+  video.pending_analysis = { request_id: requestId, session_id: null, job_id: jobId, first_at: Date.now() };
+  const requested = [];
+  const analyzer = make(async (url, init) => {
+    requested.push([url, init.method]);
+    return Response.json(mockResponse({ video_id: video.video_id, request_id: requestId }));
+  });
+  assert.equal((await analyzer.analyze(video)).status, 'completed');
+  assert.equal(requested.length, 1);
+  assert.equal(requested[0][1], undefined);
+  assert.ok(requested[0][0].endsWith('/v1/jobs/' + jobId + '?wait_ms=18000'));
+});
+
+test('an expired polling handle is recovered using the original submission', async () => {
+  const bodies = [];
+  const analyzer = make(async (_url, init) => {
+    if (init.method !== 'POST') return new Response(null, { status: 404 });
+    bodies.push(init.body);
+    const request = JSON.parse(init.body);
+    if (bodies.length === 2) return Response.json(mockResponse(request));
+    return Response.json({ job_id: 'a'.repeat(32), video_id: request.video_id, request_id: request.request_id }, { status: 202 });
+  });
+  assert.equal((await analyzer.analyze(structuredClone(rec))).status, 'completed');
+  assert.deepEqual(bodies, [bodies[0], bodies[0]]);
+});
+
+test('reconnecting to the same job keeps one dashboard poll loop', async () => {
+  const dashboardResponse = Promise.withResolvers();
+  let request;
+  let resultPolls = 0;
+  let dashboardPolls = 0;
+  const analyzer = createAnalyzer({
+    getSettings: () => ({ ...settings(), enableDashboardEvents: true }),
+    sleepImpl: async () => {},
+    fetchImpl: async (url, init) => {
+      if (init.method === 'POST') {
+        request = JSON.parse(init.body);
+        return Response.json({ job_id: 'b'.repeat(32), video_id: request.video_id, request_id: request.request_id }, { status: 202 });
+      }
+      if (url.includes('/dashboard?')) {
+        dashboardPolls++;
+        return dashboardResponse.promise;
+      }
+      if (++resultPolls === 1) return new Response(null, { status: 404 });
+      return Response.json(mockResponse(request));
+    },
+  });
+  const completed = await analyzer.analyze(structuredClone(rec), { onDashboardStage() {} });
+  dashboardResponse.resolve(Response.json({ done: true, events: [], server_at_ms: Date.now() }));
+  assert.equal(completed.status, 'completed');
+  assert.equal(resultPolls, 2);
+  assert.equal(dashboardPolls, 1);
 });
 
 test('visit abort sends exactly one skip while poll sleep is pending', async () => {

@@ -217,6 +217,7 @@ test('supported banner mounts beside the description and clears on a no-claims u
   assert.equal(disclosure.tag, 'details');
   assert.equal(disclosure.open, false);
   assert.equal(disclosure.children[0].tag, 'summary');
+  assert.equal(disclosure.children[0].children[1].textContent, 'Trusted');
   assert.match(disclosure.children[1].children[0].textContent, /covers the transcript/);
   assert.equal(disclosure.children[1].children[1].textContent, 'The evidence supports the central claim.');
   assert.equal(disclosure.children[1].children[3].children[0].textContent, 'Only transcript claims were checked.');
@@ -252,9 +253,36 @@ test('trusted badge follows the backend material claims when secondary evidence 
     ],
   } };
   assert.equal(display(record, a).text, 'Evidence supports the main transcript claims');
+  record.v04 = true;
+  record.analysis.claims[0].assessment.policy_trace = { policy_mode: 'model', public_evidence_verified: false };
+  assert.equal(display(record, a), null);
+  record.analysis.claims[0].assessment.policy_trace.public_evidence_verified = true;
+  assert.equal(display(record, a).text, 'Trusted');
+  delete record.v04;
   record.analysis.status = 'no_checkable_claims';
   assert.equal(display(record, a), null);
   record.analysis.status = 'completed';
   record.analysis.video_assessment.material_claim_ids.push('secondary');
   assert.deepEqual(display(record, a), { color: 'neutral', text: 'Assessment inconclusive' });
+});
+
+test('v0.5 badge field drives Trusted, Misleading and Misinformation', () => {
+  const base = (badge, label, claimLabel, reasons = []) => ({ video_id: a, v04: true, analysis: {
+    video_id: a, status: 'completed',
+    claims: [{ claim_id: 'central', text: 'Central claim', assessment: { label: claimLabel } }],
+    video_assessment: {
+      label, badge, rationale: 'r', main_message_assessed: true, material_claim_ids: ['central'], reasons,
+      policy_trace: { trusted_eligible: badge === 'trusted', misinformation_eligible: badge !== 'trusted',
+        contradicted_central_claim_ids: ['central'] },
+    },
+  } });
+  const peripheral = { code: 'secondary_claim_contradicted', explanation: 'Side claim is wrong', claim_ids: [], evidence_ids: [] };
+  const minor = display(base('trusted', 'trusted_with_minor_misinformation', 'supported', [peripheral]), a);
+  assert.deepEqual([minor.color, minor.text], ['green', 'Trusted']);
+  assert.equal(minor.reasons[0].explanation, 'Side claim is wrong');
+  const misleading = display(base('misleading', 'misleading', 'contradicted'), a);
+  assert.deepEqual([misleading.color, misleading.text], ['orange', 'Misleading']);
+  const misinfo = display(base('misinformation', 'misinformation', 'contradicted'), a);
+  assert.deepEqual([misinfo.color, misinfo.text], ['red', 'Misinformation detected']);
+  assert.equal(display(base('none', 'partly_verified', 'supported'), a), null);
 });

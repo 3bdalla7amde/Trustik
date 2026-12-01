@@ -118,6 +118,31 @@ test('restart recovery: an orphaned extracting record is re-run and flagged', as
   assert.ok(rec.timings.attempts.some((x) => x.extractor_id === '_run_marker' && x.reason === 'worker_restart'));
 });
 
+test('restart recovery replays the persisted request ID of an orphaned analysis', async () => {
+  const storage = new FakeStorage();
+  const firstSubmission = Promise.withResolvers();
+  const oldWorkerResponse = Promise.withResolvers();
+  const backendUrl = 'http://localhost:8080';
+  const a = await makeStack({ storage, backendUrl, analyzerFetch: async (_url, init) => {
+    firstSubmission.resolve(JSON.parse(init.body));
+    return oldWorkerResponse.promise;
+  } });
+  a.pipeline.ingest(batch(1));
+  const first = await firstSubmission.promise;
+  const reopened = new FakeStorage();
+  reopened.data = structuredClone(storage.data);
+  const b = await makeStack({ storage: reopened, resume: true, analyzerFetch: async (_url, init) => {
+    const resumed = JSON.parse(init.body);
+    assert.equal(resumed.request_id, first.request_id);
+    return Response.json(mockResponse(resumed));
+  } });
+  oldWorkerResponse.resolve(Response.json(mockResponse(first)));
+  await Promise.all([a.pipeline.idle(), b.pipeline.idle()]);
+  const result = b.pipeline.getVideo(first.video_id);
+  assert.equal(result.status, 'completed');
+  assert.equal(result.pending_analysis, undefined);
+});
+
 test('store prune removes artifact payload keys with the right key, not a v: prefixed one', async () => {
   const { createStore } = await import('../core/store.js');
   const storage = new FakeStorage();
@@ -169,17 +194,13 @@ test('videoConcurrency > 1 lets several videos run at once', async () => {
 });
 
 
-test('analysis waits for higher ranks and sends one video at a time', async () => {
+test('ready analyses use free capacity while an earlier caption is still loading', async () => {
   const items = batch(3);
   const [first, second, third] = items.map(item => item.video_id);
   let releaseFirstCaption;
   const firstCaption = new Promise(resolve => { releaseFirstCaption = resolve; });
   let secondCaptionStarted;
   const secondCaption = new Promise(resolve => { secondCaptionStarted = resolve; });
-  let releaseFirstAnalysis;
-  const firstAnalysis = new Promise(resolve => { releaseFirstAnalysis = resolve; });
-  let firstAnalysisStarted;
-  const started = new Promise(resolve => { firstAnalysisStarted = resolve; });
   const sent = [];
   const stack = await makeStack({
     backendUrl: 'http://127.0.0.1:8000',
@@ -191,10 +212,6 @@ test('analysis waits for higher ranks and sends one video at a time', async () =
     analyzerFetch: async (_url, options) => {
       const request = JSON.parse(options.body);
       sent.push(request.video_id);
-      if (request.video_id === first) {
-        firstAnalysisStarted();
-        await firstAnalysis;
-      }
       return new Response(JSON.stringify(mockResponse(request)), { status: 200 });
     },
   });
@@ -203,13 +220,10 @@ test('analysis waits for higher ranks and sends one video at a time', async () =
   // Wait for the second caption to finish parsing while rank 1 is blocked.
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(stack.pipeline.getVideo(second).transcript);
-  assert.deepEqual(sent, []);
+  assert.deepEqual(sent, [second, third]);
   releaseFirstCaption();
-  await started;
-  assert.deepEqual(sent, [first]);
-  releaseFirstAnalysis();
   await stack.pipeline.idle();
-  assert.deepEqual(sent, [first, second, third]);
+  assert.deepEqual(sent, [second, third, first]);
 });
 
 
@@ -346,21 +360,21 @@ test('live scheduling defers paid lookahead and analyzes the current visit first
   assert.equal(s.pipeline.getVideo(items[0].video_id).analysis.video_id, items[0].video_id);
 });
 
-test('rapid A-B-A visits persist the first paid result without publishing it to the second A visit', async () => {
+test('rapid A-B-A visits reuse the in-flight analysis and then the completed result', async () => {
   const [a, b] = batch(2);
-  const released = [Promise.withResolvers(), Promise.withResolvers()];
-  const firstA = Promise.withResolvers();
-  const secondA = Promise.withResolvers();
-  let aCalls = 0;
+  const release = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let calls = 0;
   const stack = await makeStack({
     backendUrl: 'http://127.0.0.1:8000',
     settingsPatch: { enableAdaptiveScheduler: true, schedulerShadowMode: false, analysisConcurrency: 2 },
     analyzerFetch: async (_url, init) => {
       const req = JSON.parse(init.body);
-      if (req.video_id !== a.video_id) return Response.json(mockResponse(req));
-      const index = aCalls++;
-      [firstA, secondA][index]?.resolve(req.request_id);
-      await released[index].promise;
+      if (req.video_id === a.video_id) {
+        calls++;
+        started.resolve(req.request_id);
+        await release.promise;
+      }
       return Response.json(mockResponse(req));
     },
   });
@@ -370,21 +384,105 @@ test('rapid A-B-A visits persist the first paid result without publishing it to 
   stack.pipeline.ingest([a, b]);
   visit(a, 1);
   try {
-    const oldId = await firstA.promise;
-    visit(b, 2);
-    visit(a, 3);
-    released[0].resolve();
-    for (let i = 0; i < 50 && aCalls < 2; i++) await sleep(5);
+    const requestId = await started.promise;
+    visit({ video_id: null }, 2);
+    assert.equal(stack.pipeline.signalFor(a.video_id).aborted, false);
+    visit(b, 3);
+    assert.equal(stack.pipeline.signalFor(a.video_id).aborted, false);
     assert.equal(stack.pipeline.getVideo(a.video_id, 1).analysis, null);
-    await stack.store.flush();
-    const saved = stack.storage.data['v:' + a.video_id].stale_analysis;
-    assert.equal(saved.result.request_id, oldId);
-    assert.equal(saved.visit.visit_generation, 1);
-    assert.equal(aCalls, 2);
-    released[1].resolve();
+    visit(a, 4);
+    release.resolve();
     assert.equal(await stack.pipeline.idle(1000), true);
-    assert.equal(stack.pipeline.getVideo(a.video_id, 1).analysis.request_id, await secondA.promise);
+    assert.equal(stack.pipeline.getVideo(a.video_id, 1).analysis.request_id, requestId);
+    visit(b, 5);
+    visit(a, 6);
+    assert.equal(await stack.pipeline.idle(1000), true);
+    assert.equal(stack.pipeline.getVideo(a.video_id, 1).analysis.request_id, requestId);
+    assert.equal(calls, 1);
   } finally {
-    for (const gate of released) gate.resolve();
+    release.resolve();
   }
+});
+
+test('a running analysis is kept four feed positions back and stopped at the fifth', async () => {
+  const items = batch(6);
+  const release = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const first = items[0].video_id;
+  const calls = [];
+  const stack = await makeStack({
+    backendUrl: 'http://127.0.0.1:8000',
+    settingsPatch: { enableAdaptiveScheduler: true, schedulerShadowMode: false },
+    analyzerFetch: async (_url, init) => {
+      const req = JSON.parse(init.body);
+      calls.push(req.video_id);
+      if (req.video_id === first) {
+        started.resolve();
+        await release.promise;
+      }
+      return Response.json(mockResponse(req));
+    },
+  });
+  const visit = index => stack.pipeline.visit(1, { video_id: items[index].video_id, visit_generation: index + 1 });
+  stack.pipeline.ingest(items);
+  visit(0);
+  try {
+    await started.promise;
+    const signal = stack.pipeline.signalFor(first);
+    visit(4);
+    assert.equal(signal.aborted, false);
+    visit(5);
+    assert.equal(signal.aborted, true);
+  } finally {
+    release.resolve();
+  }
+  assert.equal(await stack.pipeline.idle(1000), true);
+  assert.equal(calls[1], items[5].video_id);
+  assert.equal(stack.pipeline.getVideo(first).analysis.status, 'completed');
+});
+
+test('queued work beyond the window waits for a revisit while retained work follows the active video', async () => {
+  const items = batch(5);
+  const ids = items.map(item => item.video_id);
+  const release = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const calls = [];
+  const stack = await makeStack({
+    backendUrl: 'http://127.0.0.1:8000',
+    settingsPatch: { enableAdaptiveScheduler: true, schedulerShadowMode: false, backwardRetentionVideos: 1 },
+    analyzerFetch: async (_url, init) => {
+      const req = JSON.parse(init.body);
+      calls.push(req.video_id);
+      if (req.video_id === ids[0]) {
+        started.resolve();
+        await release.promise;
+      }
+      return Response.json(mockResponse(req));
+    },
+  });
+  const visit = (index, visit_generation) => stack.pipeline.visit(1, { video_id: ids[index], visit_generation });
+  const waitForTranscript = async id => {
+    for (let i = 0; i < 50 && !stack.pipeline.getVideo(id).transcript; i++) await sleep(5);
+    assert.ok(stack.pipeline.getVideo(id).transcript);
+  };
+  stack.pipeline.ingest(items);
+  visit(0, 1);
+  try {
+    await started.promise;
+    visit(1, 2);
+    await waitForTranscript(ids[1]);
+    visit(3, 3);
+    await waitForTranscript(ids[3]);
+    visit(4, 4);
+    await waitForTranscript(ids[4]);
+    assert.deepEqual(calls, [ids[0]]);
+    assert.equal(stack.pipeline.getVideo(ids[1]).status, 'transcript_ready');
+  } finally {
+    release.resolve();
+  }
+  assert.equal(await stack.pipeline.idle(1000), true);
+  assert.deepEqual(calls, [ids[0], ids[4], ids[3]]);
+  visit(1, 5);
+  assert.equal(await stack.pipeline.idle(1000), true);
+  assert.deepEqual(calls, [ids[0], ids[4], ids[3], ids[1]]);
 });

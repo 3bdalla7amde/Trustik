@@ -58,7 +58,7 @@
     snapshot = nextSnapshot;
 
     host = node('aside');
-    host.setAttribute('aria-label', 'TikTrust transcript assessment');
+    host.setAttribute('aria-label', 'Trustik transcript assessment');
     host.style.cssText = 'position:fixed;inset-inline-end:12px;inset-block-end:12px;z-index:2147483646;inline-size:min(23rem,calc(100vw - 24px))';
     const root = host.attachShadow({ mode: 'closed' });
     const style = node('style', `
@@ -80,10 +80,10 @@
     `);
     disclosure = node('details');
     disclosure.open = open;
-    const summary = node('summary', 'TikTrust transcript assessment');
+    const summary = node('summary', 'Trustik transcript assessment');
     const section = node('section');
     const assessment = analysis?.video_assessment;
-    section.append(node('h2', assessment ? copy.finding(assessment.label) : copy.processing(record.status)));
+    section.append(node('h2', assessment ? copy.finding(assessment.label, assessment) : copy.processing(record.status)));
     if (assessment) section.append(node('p', copy.scope, 'note'));
     if (analysis?.status === 'partial' && assessment) section.append(node('p', 'Analysis incomplete.', 'note'));
     if (analysis?.mock) section.append(node('p', 'Synthetic test result.', 'note'));

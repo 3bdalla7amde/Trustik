@@ -32,7 +32,7 @@
       } catch (error) { capture.error = String(error?.message || error); }
       await sleep(Math.min(5000, 300 * 2 ** Math.min(attempt, 5)));
     }
-    throw new Error('TikTrust worker did not accept feed data');
+    throw new Error('Trustik worker did not accept feed data');
   }
   globalThis.tikTrustVisitSession = () => sessionReady ? sessionId : null;
   let delivery = deliver({ type: 'PAGE_SESSION', v: 1, session_id: sessionId });

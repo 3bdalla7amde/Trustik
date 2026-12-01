@@ -77,3 +77,21 @@ test('late backend observations retain source times and badge decision time', ()
   bus.serverStage('1', null, null);
   assert.deepEqual(bus.events().map(({ t }) => t), [0, 1.125, 5.375, 6]);
 });
+
+test('a new feed drops old rows and late events; a manual reset lets running work reappear', () => {
+  let time = 100;
+  const bus = createDashboardBus({ enabled: () => true, clock: () => time });
+  bus.emit('1:preload', 'feed', 'done');
+  bus.emit('1:preload', 'extract', 'running');
+  bus.emit('2:preload', 'feed', 'done');
+  bus.reset({ newFeed: true });
+  bus.emit('1:preload', 'extract', 'done');
+  assert.deepEqual(bus.snapshot(), { start: undefined, events: [] });
+  time = 500;
+  bus.emit('1:preload', 'feed', 'done');
+  bus.emit('1:preload', 'extract', 'running');
+  assert.deepEqual(bus.events().map(({ t, stage }) => [t, stage]), [[0, 'feed'], [0, 'extract']]);
+  bus.reset();
+  bus.emit('1:preload', 'extract', 'done');
+  assert.deepEqual(bus.events().map(({ stage }) => stage), ['extract']);
+});

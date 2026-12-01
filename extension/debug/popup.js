@@ -3,6 +3,7 @@ import { MSG, PROTOCOL_VERSION } from '../core/messages.js';
 import { CONTRACT_VERSION } from '../analysis/client.js';
 import { measure, measureCrawl } from './stats.js';
 import { orderVideos, resolveCurrent } from './video-order.js';
+import { setupRuntimeSettings } from './runtime-settings.js';
 
 const send = (type, extra = {}) => chrome.runtime.sendMessage({ type, v: PROTOCOL_VERSION, ...extra });
 const copy = globalThis.TikTrustAssessmentCopy;
@@ -35,8 +36,28 @@ const params = new URL(location.href).searchParams;
 const dashboardView = params.get('view') === 'dashboard';
 let sourceTabId = Number(params.get('sourceTab')) || 0;
 document.body.classList.toggle('toolbar-popup', !dashboardView);
-$('viewTitle').textContent = dashboardView ? 'TikTrust dashboard' : 'TikTrust';
+$('viewTitle').textContent = dashboardView ? 'Trustik dashboard' : 'Trustik';
 document.title = $('viewTitle').textContent;
+
+// Toolbar popup uses the v0.1 layout: settings and feed controls on top, then the video table.
+// The dashboard keeps Research measurements, Diagnostics and Backend settings.
+if (!dashboardView) {
+  const extras = $('popupExtras');
+  const settings = $('settings');
+  settings.open = false;  // connection settings start collapsed in the popup
+  extras.append(settings, document.querySelector('.feed-controls'), $('videoList'));
+  $('videoList').hidden = false;
+}
+
+async function openPage(path, extra = {}) {
+  const tab = await getPopupTab().catch(() => null);
+  const url = new URL(path, location.href);
+  const source = dashboardView ? sourceTabId : tab?.id;
+  if (source) url.searchParams.set('sourceTab', String(source));
+  for (const [key, value] of Object.entries(extra)) url.searchParams.set(key, value);
+  await chrome.tabs.create({ url: url.href });
+}
+$('openPipeline').addEventListener('click', () => openPage('pipeline-dashboard.html', { mode: 'live' }));
 
 async function getPopupTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -72,7 +93,7 @@ async function captureStatus(tab) {
     line.textContent += (state.error ? ' · Error: ' + state.error : '') +
       (!state.session ? ' · Capture session is not ready' : '');
   } catch {
-    line.textContent = 'TikTrust could not reach its capture script in this tab. Refresh TikTok and check that the extension has site access.';
+    line.textContent = 'Trustik could not reach its capture script in this tab. Refresh TikTok and check that the extension has site access.';
   }
 }
 async function refreshCurrentVideo() {
@@ -105,7 +126,7 @@ function renderPopup() {
   const assessment = analysis?.video_assessment;
   const title = record?.metadata?.title?.trim() || record?.metadata?.description?.trim() || '';
   const finding = recordsUnavailable ? 'Saved records are unavailable'
-    : assessment ? copy.finding(assessment.label)
+    : assessment ? copy.finding(assessment.badge && assessment.badge !== 'none' ? assessment.badge : assessment.label, assessment)
     : record ? copy.processing(record.status)
     : currentVideo?.id ? 'Waiting for this video to be captured'
     : 'Open a video on TikTok to see its assessment';
@@ -196,13 +217,13 @@ function renderMeasurements() {
     ['Time to transcript', ms(s.timeToTranscriptMs)],
   ]);
   if (!Object.values(s.groups).some(group => group.crawl.runs)) {
-    section('Crawl4AI', [['Recorded crawl runs', 'No samples in retained results']], true);
+    section('Page retrieval', [['Recorded page-fetch runs', 'No samples in retained results']], true);
   }
   for (const [mode, group] of Object.entries(s.groups)) {
     if (!group.videos) continue;
     const label = mode === 'Live backend' ? 'Live' : mode;
     const crawl = group.crawl;
-    if (crawl.runs) section(label + ' Crawl4AI', [
+    if (crawl.runs) section(label + ' page retrieval', [
       ['Analyses with crawl timings', crawl.runs],
       ['Crawl stage median / p95', ms(crawl.stageMs)],
       ['Page attempts median / p95', ms(crawl.pageMs)],
@@ -226,7 +247,14 @@ function renderMeasurements() {
       ['Extracted claims', group.claims],
       ['Claims with relevant evidence', fraction(group.claimEvidence, group.claims)],
       ['Claims with a relevant published review', fraction(group.relevantClaims, group.claims)],
-      ...breakdown('Processing status', group.processing), ...breakdown('Video assessment', group.labels),
+      ...breakdown('Processing status', group.processing), ...breakdown('Public badge', group.badges),
+      ['Misleading (stated conclusion contradicted)', group.verdict.misleadingConclusion],
+      ['Trusted kept despite a wrong side detail', group.verdict.trustedWithSideError],
+      ['Outdated / time-sensitive claims flagged', group.verdict.outdated],
+      ['Google Scholar lookups (failed)', `${group.verdict.scholarLookups} (${group.verdict.scholarFailures})`],
+      ...breakdown('Independent sources required', group.verdict.requiredSources),
+      ...breakdown('Analysis failure cause', group.verdict.llmFailures),
+      ...breakdown('Video assessment', group.labels),
       ...breakdown('Claim assessment', group.claimLabels), ...breakdown('Claim domain', group.domains),
       ...breakdown('Lookup outcome', group.lookups),
     ], mode === 'Live backend');
@@ -341,10 +369,11 @@ function renderRows() {
     else if (r.status === 'analysis_queued') anText = 'Queued for analysis';
     const ancell = el('td', null, 'analysis-cell');
     ancell.colSpan = 5;
-    ancell.append(el('strong', an?.video_assessment ? copy.finding(an.video_assessment.label) : copy.processing(r.status)));
+    ancell.append(el('strong', an?.video_assessment ? copy.finding(an.video_assessment.badge && an.video_assessment.badge !== 'none'
+      ? an.video_assessment.badge : an.video_assessment.label, an.video_assessment) : copy.processing(r.status)));
     if (anText !== '—') ancell.append(el('div', anText, 'note'));
     const crawl = measureCrawl(an ? [an] : []);
-    if (crawl.runs) ancell.append(el('div', `Crawl4AI · ${crawl.stageMs.median.toFixed(1)} ms · ${crawl.retrieved} retrieved · ${crawl.failures} failed`, 'note'));
+    if (crawl.runs) ancell.append(el('div', `Page retrieval · ${crawl.stageMs.median.toFixed(1)} ms · ${crawl.retrieved} retrieved · ${crawl.failures} failed`, 'note'));
     if (r.timings.backend_network) {
       const network = r.timings.backend_network;
       ancell.append(el('div', `↑ ${bytes(network.sent_bytes)} · ↓ ${bytes(network.received_bytes)}`, 'note'));
@@ -452,14 +481,15 @@ let refreshGeneration = 0;
 async function refresh() {
   const generation = ++refreshGeneration;
   try {
-    const res = await send(MSG.LIST_VIDEOS, { limit: 1000, tab_id: sourceTabId });
+    const res = await send(MSG.LIST_VIDEOS, { limit: 1000, tab_id: sourceTabId, follow: dashboardView });
     if (generation !== refreshGeneration) return;
     if (!res?.ok || !Array.isArray(res.videos)) throw new Error('Records unavailable');
     recordsUnavailable = false;
     videos = res.videos;
+    if (dashboardView && res.tab_id) sourceTabId = res.tab_id;
     session = res.session ?? null;
     $('sessionNumber').textContent = session?.id ? 'Session ' + session.id : 'Session number unavailable';
-    if (!dashboardView) renderPopup();
+    if (!dashboardView) { renderPopup(); renderRows(); }
     else if (!$('measurements').hidden) renderMeasurements();
     else if (!$('videoList').hidden) renderRows();
   } catch {
@@ -471,7 +501,9 @@ async function refresh() {
   }
 }
 
-const views = { measurementsTab: 'measurements', videosTab: 'videoList', diagnosticsTab: 'diagnostics' };
+const openRuntimeSettings = setupRuntimeSettings(update => send(MSG.BACKEND_SETTINGS, { update }));
+const views = { measurementsTab: 'measurements', videosTab: 'videoList', diagnosticsTab: 'diagnostics',
+  runtimeSettingsTab: 'runtimeSettings', pipelineTab: 'pipelineView' };
 for (const [buttonId, sectionId] of Object.entries(views)) {
   $(buttonId).addEventListener('click', () => {
     for (const [id, section] of Object.entries(views)) {
@@ -480,6 +512,15 @@ for (const [buttonId, sectionId] of Object.entries(views)) {
     }
     if (sectionId === 'measurements' && !recordsUnavailable) renderMeasurements();
     if (sectionId === 'videoList') renderRows();
+    if (sectionId === 'pipelineView') {
+      const frame = $('pipelineFrame');
+      if (!frame.src) frame.src = 'pipeline-dashboard.html?embed=1&mode=live';
+      return;
+    }
+    if (sectionId === 'runtimeSettings') {
+      openRuntimeSettings();
+      return;
+    }
     if (liveUpdates) {
       refresh();
       refreshCurrentVideo();
@@ -516,12 +557,13 @@ async function init() {
       await new Promise(resolve => setTimeout(resolve, 250));
       response = await send(MSG.GET_SETTINGS);
     }
-    if (!response?.ok || !response.settings) throw new Error(response?.error || 'TikTrust settings are unavailable.');
+    if (!response?.ok || !response.settings) throw new Error(response?.error || 'Trustik settings are unavailable.');
     const s = response.settings;
     backendConfigured = Boolean(s.enabled && s.backendUrl);
     $('backendUrl').value = s.backendUrl;
     $('languages').value = s.preferredLanguages.join(', ');
     $('concurrency').value = s.analysisConcurrency ?? 1;
+    $('adaptiveScheduler').checked = s.enableAdaptiveScheduler && !s.schedulerShadowMode;
     await refresh();
     return true;
   } catch (error) {
@@ -542,12 +584,66 @@ $('save').addEventListener('click', async () => {
         backendUrl: $('backendUrl').value,
         preferredLanguages: $('languages').value.split(',').map((x) => x.trim()).filter(Boolean),
         analysisConcurrency: Number($('concurrency').value) || 1,
+        enableAdaptiveScheduler: $('adaptiveScheduler').checked,
+        schedulerShadowMode: !$('adaptiveScheduler').checked,
+        ...($('clearServerToken').checked ? { serverToken: '' } :
+          $('serverToken').value ? { serverToken: $('serverToken').value } : {}),
       },
     });
     if (!response?.ok) throw new Error(response?.error || 'Settings are unavailable.');
+    $('serverToken').value = '';
+    $('clearServerToken').checked = false;
     if (await init()) status.textContent = 'Settings saved.';
   } catch (error) {
     status.textContent = `Could not save settings. ${error.message}`;
+  }
+});
+
+$('inspectBackend').addEventListener('click', async () => {
+  const button = $('inspectBackend');
+  const status = $('backendDiagnosticsStatus');
+  const list = $('backendDiagnostics');
+  button.disabled = true;
+  list.replaceChildren();
+  status.textContent = 'Checking effective configuration…';
+  try {
+    const { settings } = await send(MSG.GET_SETTINGS);
+    if (!settings?.backendUrl) throw new Error('Save a backend URL first.');
+    const response = await fetch(settings.backendUrl + '/health', {
+      credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(4000),
+    });
+    if (!response.ok) throw new Error('The backend did not return diagnostics.');
+    const health = await response.json();
+    if (health.contract_version !== CONTRACT_VERSION) throw new Error('The backend wire version does not match.');
+    const fields = {
+      'Analysis mode': health.mode,
+      'Extraction routes': health.reasoning_routes,
+      'Checking routes': health.checking_routes,
+      'Assessment policy': health.policy_mode,
+      'Verdict switches': health.verdict_switches,
+      'Source verification': health.source_verification_enabled,
+      'Published fact checks': health.google_factcheck_api_enabled,
+      'Retrieval': health.retrieval,
+      'Backend queue and durable jobs': health.queue,
+      'Provider circuit breakers': health.provider_capacity,
+      'Caches': health.cache,
+      'Build': health.build,
+      'Extension scheduler': settings.enableAdaptiveScheduler && !settings.schedulerShadowMode ? 'Priority scheduling' : 'Feed order',
+    };
+    for (const [label, value] of Object.entries(fields)) {
+      const term = document.createElement('dt');
+      const detail = document.createElement('dd');
+      term.textContent = label;
+      detail.textContent = typeof value === 'object' ? JSON.stringify(value) : String(value ?? 'Unavailable');
+      list.append(term, detail);
+    }
+    status.textContent = health.authentication_required && !settings.serverTokenConfigured
+      ? 'The backend is reachable. Save an access token before submitting analyses.'
+      : 'Backend settings loaded. Provider credentials have not been tested.';
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
   }
 });
 
@@ -585,7 +681,7 @@ $('connectLocal').addEventListener('click', async () => {
     if (!await init()) return;
     status.textContent = `Connected to ${backendUrl} (${health.mode} mode)`;
   } catch (error) {
-    status.textContent = `Could not connect to TikTrust at ${backendUrl}. ${error.message}`;
+    status.textContent = `Could not connect to Trustik at ${backendUrl}. ${error.message}`;
   } finally {
     button.disabled = false;
   }
@@ -594,7 +690,7 @@ $('connectLocal').addEventListener('click', async () => {
 $('export').addEventListener('click', async () => {
   let result;
   try {
-    result = await send(MSG.EXPORT_DASHBOARD, { tab_id: sourceTabId, limit: 1000 });
+    result = await send(MSG.EXPORT_DASHBOARD, { tab_id: sourceTabId, limit: 1000, follow: dashboardView });
     if (!result?.ok) throw new Error('Export unavailable.');
   } catch {
     $('measurementStatus').textContent = 'Could not export records and pipeline events.';

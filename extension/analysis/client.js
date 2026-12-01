@@ -42,7 +42,7 @@ function sleep(ms, signal) {
   });
 }
 
-export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a), clock = realClock, extensionVersion = '0.1.1', newId = defaultId, getNetworkSession = () => null, onNetwork = async () => {}, onProgress = () => {}, retryDelayMs = 10000, sleepImpl = sleep }) {
+export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a), clock = realClock, extensionVersion = '0.4.0', newId = defaultId, getNetworkSession = () => null, onNetwork = async () => {}, onProgress = () => {}, retryDelayMs = 10000, sleepImpl = sleep }) {
   const enabled = () => {
     const s = getSettings();
     return !!(s.enabled && s.backendUrl);
@@ -87,9 +87,7 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
     error: { code, category, message: `client: ${message}`, retryable },
   });
 
-  async function analyzeOnce(rec, session, reportProgress, visitSignal, onDashboardStage) {
-    const s = getSettings();
-    const req = buildRequest(rec);
+  async function analyzeOnce(rec, req, s, session, reportProgress, visitSignal, dashboard, saved, save, priority) {
     const url = s.backendUrl.replace(/\/+$/, '') + '/v1/analyze';
     const network = {
       sent_bytes: 0, received_bytes: 0, requests: 0, responses: 0,
@@ -100,7 +98,6 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), s.analyzeDeadlineMs * 2 + 35000);
     let skipRequest;
-    let observingDashboard = false;
     async function fetchTimed(endpoint, init, pollSignal) {
       const call = new AbortController();
       const abort = () => call.abort();
@@ -113,8 +110,9 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
       network.sent_bytes += encoder.encode(init.body ?? '').byteLength;
       try {
         const headers = { ...init.headers };
+        if (s.serverToken) headers.Authorization = 'Bearer ' + s.serverToken;
         if (session?.id) headers['X-TikTrust-Session'] = session.id;
-        const response = await fetchImpl(endpoint, { ...init, headers, signal: call.signal });
+        const response = await fetchImpl(endpoint, { ...init, headers, signal: call.signal, redirect: 'error' });
         const bytes = await response.arrayBuffer();
         network.received_bytes += bytes.byteLength;
         network.responses++;
@@ -139,10 +137,14 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
       }
     }
     try {
-      let res = await fetchTimed(url, {
+      const restored = saved.job_id;
+      let res = restored ? { status: 202, json: () => ({
+        job_id: restored, video_id: req.video_id, request_id: req.request_id, wait_supported: true,
+      }) } : await fetchTimed(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-TikTrust-Async': '1',
-          ...(onDashboardStage ? { 'X-TikTrust-Dashboard': '1' } : {}),
+          ...(priority ? { 'X-TikTrust-Priority': priority() } : {}),
+          ...(dashboard ? { 'X-TikTrust-Dashboard': '1' } : {}),
           ...(s.enableVisualEnrichment && rec.transcript.source !== 'ocr' ? { 'X-TikTrust-Visual': '1' } : {}) },
         body: JSON.stringify(req),
         credentials: 'omit',
@@ -153,11 +155,18 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
         if (!/^[a-f0-9]{32}$/.test(pending?.job_id ?? '') || pending.video_id !== req.video_id || pending.request_id !== req.request_id) {
           return failure(req, 'invalid analysis job', false, 'invalid_response', 'validation');
         }
+        if (pending.wait_supported && saved.job_id !== pending.job_id) {
+          saved.job_id = pending.job_id;
+          await save?.({ ...saved });
+        }
         const jobUrl = s.backendUrl.replace(/\/+$/, '') + '/v1/jobs/' + pending.job_id;
-        if (onDashboardStage) {
+        if (dashboard && dashboard.url !== jobUrl) {
           // Observation continues independently when the normal poll is cancelled by a visit change.
-          observingDashboard = true;
-          void observeDashboard(jobUrl, session, onDashboardStage, s.analyzeDeadlineMs);
+          dashboard.controller?.abort();
+          dashboard.url = jobUrl;
+          dashboard.controller = new AbortController();
+          void observeDashboard(jobUrl, session, dashboard.report, s.analyzeDeadlineMs, dashboard.controller.signal,
+            pending.wait_supported, s.serverToken);
         }
         let wake;
         const abort = () => {
@@ -178,17 +187,19 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
             wake = undefined;
           }
         };
-        const skipped = () => failure(req, 'visit ended', false, 'visit_skipped', 'transport');
+        const skipped = () => failure(req, 'visit ended', false, 'visit_skipped', 'cancelled');
         try {
           let pollDelay = Math.min(5000, Math.max(250, Number(pending.poll_after_ms) || 1000));
           if (pending.progress && !visitSignal?.aborted) reportProgress(pending.progress);
           let pollFailures = 0;
+          let waitBusy = false;
           for (;;) {
-            await duringVisit(() => sleepImpl(pollDelay, visitSignal));
+            if (!pending.wait_supported || pollFailures || waitBusy) await duringVisit(() => sleepImpl(pollDelay, visitSignal));
             if (visitSignal?.aborted) return skipped();
             if (ac.signal.aborted) return failure(req, 'analysis job timed out', true, 'timeout', 'transport');
             try {
-              res = await duringVisit(() => fetchTimed(jobUrl, { credentials: 'omit' }, visitSignal));
+              res = await duringVisit(() => fetchTimed(jobUrl + (pending.wait_supported ? '?wait_ms=18000' : ''),
+                { credentials: 'omit', headers: priority ? { 'X-TikTrust-Priority': priority() } : undefined }, visitSignal));
               if (visitSignal?.aborted) return skipped();
               pollFailures = 0;
             } catch (error) {
@@ -196,11 +207,19 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
               if (ac.signal.aborted || ++pollFailures > 2) throw error;
               continue;
             }
+            if (res.status === 404) {
+              delete saved.job_id;
+              await save?.({ ...saved });
+              return failure(req, 'analysis job unavailable', true, 'job_unavailable', 'transport');
+            }
+            if (res.status === 410) return res.json()?.status === 'expired'
+              ? failure(req, 'analysis deadline exhausted', false, 'deadline_exceeded', 'deadline') : skipped();
             if (res.status !== 202) break;
             const update = res.json();
             if (update?.job_id !== pending.job_id) {
               return failure(req, 'invalid analysis job update', false, 'invalid_response', 'validation');
             }
+            waitBusy = update.wait_busy === true;
             pollDelay = Math.min(5000, Math.max(250, Number(update.poll_after_ms) || pollDelay));
             if (update.progress) reportProgress(update.progress);
           }
@@ -212,7 +231,7 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
       // A contract-shaped body is passed through, including backend errors on non-2xx statuses.
       if (body && (res.ok || body.status === 'failed') && checkResponse(body, req) === null) return body;
       if (res.status === 429) return failure(req, 'HTTP 429', true, 'rate_limited', 'rate_limit');
-      if (!res.ok) return failure(req, `HTTP ${res.status}`, res.status >= 500, 'http_error', 'http');
+      if (!res.ok) return failure(req, `HTTP ${res.status}`, [500, 502, 503, 504].includes(res.status), 'http_error', 'http');
       return failure(req, `contract violation: ${body === null ? 'invalid_json' : checkResponse(body, req)}`,
         false, 'invalid_response', 'validation');
     } catch (e) {
@@ -230,23 +249,25 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
         rec.timings.backend_network.analysis_runs = (previous.analysis_runs ?? 0) + 1;
         try { await onNetwork(session, network); } catch { /* The analysis result remains available if telemetry persistence fails. */ }
       };
-      if (!observingDashboard) onDashboardStage?.(null, null);
+      if (dashboard && !dashboard.url) dashboard.report(null, null);
       if (skipRequest) void skipRequest.then(finishNetwork);
       else await finishNetwork();
     }
   }
 
-  async function observeDashboard(jobUrl, session, report, deadline) {
-    const signal = AbortSignal.timeout(deadline * 2 + 35000);
+  async function observeDashboard(jobUrl, session, report, deadline, stop, waitSupported, serverToken) {
+    const signal = AbortSignal.any([AbortSignal.timeout(deadline * 2 + 35000), stop]);
     let cursor = 0;
+    let interval = 400;
     let clockOffsetMs;
     const epoch = () => performance.timeOrigin + performance.now();
     try {
       while (!signal.aborted && getSettings().enableDashboardEvents) {
         const sent = epoch();
-        const response = await fetchImpl(jobUrl + '/dashboard?cursor=' + cursor, {
-          credentials: 'omit', signal,
-          headers: session?.id ? { 'X-TikTrust-Session': session.id } : {},
+        const response = await fetchImpl(jobUrl + '/dashboard?cursor=' + cursor + (waitSupported ? '&wait_ms=10000' : ''), {
+          credentials: 'omit', redirect: 'error', signal,
+          headers: { ...(session?.id ? { 'X-TikTrust-Session': session.id } : {}),
+            ...(serverToken ? { Authorization: 'Bearer ' + serverToken } : {}) },
         });
         const received = epoch();
         if (!response.ok) return;
@@ -275,18 +296,48 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
         }
         reportSkip();
         if (batch.done) return;
-        await sleepImpl(400, signal);
+        interval = batch.events.length ? 400 : Math.min(1600, interval * 2);
+        await sleepImpl(interval, signal);
       }
     } catch {
       // Dashboard observation is optional and cannot fail the analysis.
     } finally {
-      report(null, null);
+      if (!stop.aborted) report(null, null);
     }
   }
 
-  async function analyze(rec, { onDashboardStage, onClaimsExtracted, visitSignal, visit, canPublishProgress = () => true, retryTransport = true } = {}) {
+  async function analyze(rec, { onDashboardStage, onClaimsExtracted, onSubmission, visitSignal, visit,
+    priority, canPublishProgress = () => true, retryTransport = true } = {}) {
+    const s = getSettings();
+    const req = buildRequest(rec);
     const session = visit?.session_id ? { id: visit.session_id, tab: visit.tab, video_id: rec.video_id }
       : getNetworkSession(rec.video_id);
+    const dashboard = onDashboardStage && { report: onDashboardStage };
+    const sessionId = session?.id ?? null;
+    const pending = rec.pending_analysis;
+    if (pending?.cancel_only && pending.session_id) {
+      req.request_id = pending.request_id;
+      const query = new URLSearchParams({ video_id: req.video_id, request_id: req.request_id });
+      const result = failure(req, 'visit ended', false, 'visit_skipped', 'cancelled');
+      try {
+        const endpoint = s.backendUrl.replace(/\/+$/, '') + '/v1/jobs/cancel?' + query;
+        const reply = await fetchImpl(endpoint, { method: 'POST', credentials: 'omit',
+          redirect: 'error', signal: AbortSignal.timeout(5000), headers: { 'X-TikTrust-Session': pending.session_id,
+            ...(s.serverToken ? { Authorization: 'Bearer ' + s.serverToken } : {}) } });
+        result.transport_deferred = reply.status >= 500 && Date.now() - pending.first_at < 180000;
+      } catch {
+        result.transport_deferred = Date.now() - pending.first_at < 180000;
+      }
+      return result;
+    }
+    const saved = { request_id: req.request_id, session_id: sessionId, first_at: Date.now() };
+    if (pending?.session_id === sessionId &&
+        typeof pending.request_id === 'string' && pending.request_id.length >= 8 && pending.request_id.length <= 64) {
+      req.request_id = pending.request_id;
+      saved.request_id = pending.request_id;
+      saved.first_at = pending.first_at ?? saved.first_at;
+      if (/^[a-f0-9]{32}$/.test(pending.job_id ?? '')) saved.job_id = pending.job_id;
+    }
     let extractionReported = false;
     function reportProgress(progress) {
       if (progress.claims_extracted === true && !extractionReported) {
@@ -296,16 +347,28 @@ export function createAnalyzer({ getSettings, fetchImpl = (...a) => fetch(...a),
       if (canPublishProgress()) onProgress(rec, progress);
     }
     try {
-      let result = await analyzeOnce(rec, session, reportProgress, visitSignal, onDashboardStage);
-      const backendRetried = (result.telemetry?.retry_count ?? 0) > 0;
-      if (retryTransport && result.status === 'failed' && result.error?.retryable && !backendRetried && !visitSignal && enabled()) {
-        onProgress(rec, { phase: 'retry_wait', retry_at: Date.now() + retryDelayMs, retry_count: 1 });
-        await sleepImpl(retryDelayMs);
-        if (enabled()) {
-          onProgress(rec, { phase: 'retrying', retry_count: 1 });
-          result = await analyzeOnce(rec, session, reportProgress, visitSignal, onDashboardStage);
+      await onSubmission?.({ ...saved });
+      if (visitSignal?.aborted) return failure(req, 'visit ended', false, 'visit_skipped', 'cancelled');
+      const attempt = () => analyzeOnce(rec, req, s, session, reportProgress, visitSignal, dashboard, saved, onSubmission, priority);
+      let result = await attempt();
+      const error = result.error;
+      const reconnect = error?.retryable && ['transport_error', 'timeout', 'job_unavailable', 'http_error'].includes(error.code);
+      if (retryTransport && reconnect && !visitSignal?.aborted && enabled()) {
+        if (canPublishProgress()) onProgress(rec, { phase: 'retry_wait', retry_at: Date.now() + retryDelayMs, retry_count: 1 });
+        await sleepImpl(retryDelayMs, visitSignal);
+        if (!visitSignal?.aborted && enabled() && getSettings().backendUrl === s.backendUrl) {
+          if (canPublishProgress()) onProgress(rec, { phase: 'retrying', retry_count: 1 });
+          result = await attempt();
           result.client_retry_count = 1;
         }
+      }
+      if (onSubmission && !visitSignal?.aborted && Date.now() - saved.first_at < 180000 &&
+          result.error?.retryable && ['transport_error', 'timeout', 'job_unavailable', 'http_error', 'rate_limited'].includes(result.error.code)) {
+        result.transport_deferred = true;
+      }
+      if (onSubmission && sessionId && visitSignal?.aborted && result.status === 'failed') {
+        await onSubmission({ ...saved, cancel_only: true });
+        result.transport_deferred = true;
       }
       return result;
     } finally {

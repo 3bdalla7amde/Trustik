@@ -57,6 +57,10 @@ export function createFeedSessions(storage) {
       session.shadow_visits = [...(session.shadow_visits ?? []).slice(-63), snapshot];
       await save();
     },
+    latest() {
+      const [entry] = Object.entries(sessions).sort((a, b) => (b[1].started_at ?? 0) - (a[1].started_at ?? 0));
+      return entry ? Number(entry[0]) : null;
+    },
     summary(tab) {
       const session = sessions[tab];
       if (!session) return null;
@@ -100,6 +104,7 @@ export function createFeedSessions(storage) {
       rankCache.delete(session);
       await save();
     },
+    order(tab) { return sessions[tab]?.videos ?? []; },
     includes(id) {
       const pages = Object.values(sessions);
       return !pages.length || pages.some(page => ranks(page).has(id));

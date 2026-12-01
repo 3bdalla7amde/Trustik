@@ -37,7 +37,7 @@ test('imported replay shortens inactive gaps and keeps video IDs out of card lab
 });
 
 
-test('extension opens in Live and Restart reconnects without rebuilding the idle grid', async () => {
+test('extension opens in Live and Reset clears the worker history', async () => {
   const html = await readFile(new URL('../debug/pipeline-dashboard.html', import.meta.url), 'utf8');
   const elements = new Map([...html.matchAll(/id="([^"]+)"/g)].map(([, id]) => [id, {
     style: {}, classList: { add() {}, remove() {}, toggle() {} },
@@ -48,7 +48,7 @@ test('extension opens in Live and Restart reconnects without rebuilding the idle
     id: 'test-extension',
     connect() {
       const port = { onMessage: { addListener(fn) { port.receive = fn; } },
-        onDisconnect: { addListener(fn) { port.close = fn; } }, disconnect() { port.close(); } };
+        onDisconnect: { addListener(fn) { port.close = fn; } }, disconnect() { port.close(); }, postMessage(message) { port.sent = message; } };
       ports.push(port);
       return port;
     },
@@ -82,6 +82,16 @@ test('extension opens in Live and Restart reconnects without rebuilding the idle
   frames.shift()(0);
   assert.match(grid, /Assessment inconclusive[\s\S]*No badge/);
   assert.equal(frames.length, 0);
+  assert.equal(elements.get('restart').textContent, 'Reset');
+  elements.get('restart').onclick();
+  assert.equal(ports.length, 1);
+  assert.equal(ports[0].sent.type, 'reset');
+  frames.shift()(0);
+  assert.equal(elements.get('sSeen').textContent, 0);
+  ports[0].receive({ reset: [{ t: 0, video: '2', stage: 'feed', state: 'done' }] });
+  frames.shift()(0);
+  assert.equal(elements.get('sSeen').textContent, 1);
+  ports[0].close();
   elements.get('restart').onclick();
   assert.equal(ports.length, 2);
 });

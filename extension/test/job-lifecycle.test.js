@@ -3,11 +3,16 @@ import assert from 'node:assert/strict';
 import { transitionJob, canPublishForVisit } from '../core/job-lifecycle.js';
 import { sanitizeSettings } from '../core/settings.js';
 
-test('strict opt-in flags preserve legacy and malformed settings', () => {
-  for (const key of ['enableAdaptiveScheduler', 'enableSpeculativeGemini', 'enableVisualEnrichment', 'enableMultimodalFallback']) {
+test('feature flags use their defaults and preserve explicit boolean settings', () => {
+  for (const key of ['enableAdaptiveScheduler', 'enableSpeculativeGemini']) {
     assert.equal(sanitizeSettings()[key], false);
     assert.equal(sanitizeSettings({ [key]: 'true' })[key], false);
     assert.equal(sanitizeSettings({ [key]: true })[key], true);
+  }
+  for (const key of ['enableVisualEnrichment', 'enableMultimodalFallback']) {
+    assert.equal(sanitizeSettings()[key], true);
+    assert.equal(sanitizeSettings({ [key]: false })[key], false);
+    assert.equal(sanitizeSettings({ [key]: 'true' })[key], false);
   }
   assert.equal(sanitizeSettings().schedulerShadowMode, true);
   assert.equal(sanitizeSettings({ schedulerShadowMode: false }).schedulerShadowMode, false);

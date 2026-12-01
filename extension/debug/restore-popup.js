@@ -15,8 +15,8 @@ try {
   if (!tab || destination.searchParams.get('view') === 'dashboard') {
     location.replace(destination.href);
   } else {
-    status.textContent = 'TikTrust popup restored. Return to TikTok and click the TikTrust toolbar icon.';
+    status.textContent = 'Trustik popup restored. Return to TikTok and click the Trustik toolbar icon.';
   }
 } catch (error) {
-  status.textContent = `Chrome could not restore the TikTrust popup. ${error.message}`;
+  status.textContent = `Chrome could not restore the Trustik popup. ${error.message}`;
 }
