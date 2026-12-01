@@ -18,7 +18,24 @@
 body { margin: 0 auto; max-inline-size: 78rem; padding: 1.5rem clamp(1rem, 4%, 3rem) 3rem; }
 body:not(.toolbar-popup) .popup-only,
 .toolbar-popup .dashboard-only { display: none; }
-.toolbar-popup { inline-size: 22rem; max-inline-size: 100%; padding: 1rem; font-size: .875rem; }
+.toolbar-popup { inline-size: 40rem; max-inline-size: 100%; padding: .75rem; font-size: .8125rem; }
+.toolbar-popup h1 { font-size: 1.125rem; }
+.toolbar-popup h2 { font-size: 1rem; }
+.popup-extras { display: grid; gap: .5rem; margin-block-start: .5rem; }
+.popup-extras .settings-fields label { flex: 1 1 10rem; }
+.popup-extras .video-table { max-block-size: 20rem; overflow: auto; }
+/* Compact popup */
+.toolbar-popup { font-size: .75rem; line-height: 1.35; padding: .5rem; }
+.toolbar-popup .masthead { margin-block-end: .375rem; }
+.toolbar-popup h1 { font-size: 1rem; }
+.toolbar-popup h2, .toolbar-popup h3 { font-size: .875rem; }
+.toolbar-popup .row, .toolbar-popup .popup-extras { gap: .375rem; }
+.toolbar-popup button, .toolbar-popup input { padding: .15rem .45rem; min-block-size: 0; font-size: .75rem; }
+.toolbar-popup #openDashboard, .toolbar-popup #openPipeline, .toolbar-popup #connectLocal {
+  padding: .1rem .4rem; font-size: .6875rem; font-weight: 500; }
+.toolbar-popup #settings > summary { font-size: .75rem; color: var(--muted); cursor: pointer; }
+.toolbar-popup th, .toolbar-popup td { padding: .15rem .3rem; }
+.pipeline-view iframe { inline-size: 100%; block-size: min(80vh, 60rem); border: 1px solid var(--line); border-radius: .5rem; background: #000; }
 .masthead, .section-heading, .row, .view-nav { display: flex; flex-wrap: wrap; align-items: center; gap: .625rem; }
 .masthead, .section-heading { justify-content: space-between; }
 .masthead { margin-block-end: 1rem; }
@@ -114,3 +131,29 @@ thead { background: var(--surface); }
 .claim-details a { display: block; }
 .claim-details small { color: var(--muted); }
 @media (pointer: coarse) { button, input, summary { min-block-size: 2.75rem; } }
+
+.runtime-settings { max-inline-size: 68rem; }
+.runtime-settings > .section-heading { margin-block-end: 1rem; }
+#runtimeSettingsStatus, #runtimeSettingsOrigin, .runtime-restart { margin-block: .625rem; }
+.runtime-restart { border: 1px solid var(--accent); border-radius: .5rem; padding: .625rem .875rem; }
+.runtime-presets { margin: 1.25rem 0; padding: 0; border: 0; }
+.runtime-presets legend { font-weight: 650; margin-block-end: .5rem; }
+.runtime-preset-grid, .runtime-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: .75rem; }
+.runtime-preset { display: grid; justify-items: start; gap: .25rem; padding: .75rem; text-align: start; }
+.runtime-preset .note { font-size: .875rem; }
+.runtime-group { border-block-end: 1px solid var(--line); }
+.runtime-group summary { cursor: pointer; padding: .875rem 0; font-weight: 650; }
+.runtime-grid { padding-block-end: 1rem; }
+.runtime-field { display: grid; justify-items: start; align-content: start; gap: .3rem; min-inline-size: 0; }
+.runtime-field code, #runtimeSettingsOrigin code { overflow-wrap: anywhere; color: var(--muted); font-size: .75rem; }
+.runtime-field > input:not([type="checkbox"]), .runtime-field select { inline-size: 100%; }
+.runtime-field input:user-invalid { border-color: var(--danger); }
+.runtime-field select { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: .5rem; min-block-size: 2.375rem; padding: .375rem .75rem; }
+.runtime-field input[type="checkbox"] { min-block-size: 1.125rem; inline-size: 1.125rem; margin: .25rem; accent-color: var(--accent); }
+.runtime-multiple { display: flex; flex-wrap: wrap; gap: .25rem .65rem; margin: 0; padding: .35rem .5rem; border: 1px solid var(--line); }
+.runtime-multiple label { display: flex; align-items: center; }
+.runtime-guide, .runtime-pending { font-size: .8rem; }
+.runtime-guide:empty { display: none; }
+.runtime-pending { color: var(--accent); }
+.runtime-actions { position: sticky; inset-block-end: 0; background: var(--page); border-block-start: 1px solid var(--line); padding-block: .625rem; }
+#runtimeSaveStatus { margin-block-start: .5rem; }

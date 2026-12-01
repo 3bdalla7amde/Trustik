@@ -15,7 +15,7 @@
       (kind === undefined || ['video', 'carousel'].includes(kind)) &&
       (stage !== 'visit' || state === 'skipped') &&
       (state !== 'nobadge' || stage === 'badge') &&
-      (stage !== 'badge' || state !== 'done' || ['Trusted', 'Misinformation detected'].includes(note));
+      (stage !== 'badge' || state !== 'done' || ['Trusted', 'Misleading', 'Misinformation detected'].includes(note));
   }
   function parseEvents(json) {
     const file = JSON.parse(json);

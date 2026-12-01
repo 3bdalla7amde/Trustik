@@ -98,17 +98,32 @@
     const materialIds = assessment?.material_claim_ids ?? [];
     if (!trace || !materialIds.length || !analysis.claims?.length) return inconclusive();
     const claimsById = new Map(analysis.claims.map(claim => [claim.claim_id, claim]));
+    const publicEvidence = id => {
+      const proof = claimsById.get(id)?.assessment?.policy_trace;
+      return !strictBadges || !proof || proof.public_evidence_verified === true ||
+        (proof.public_evidence_verified == null && proof.policy_mode !== 'model' && proof.source_verification_enabled !== false);
+    };
     const missingVisual = record.visual_coverage?.material_missing ||
       analysis.extraction?.visual_context?.needs_visual_context;
-    const trusted = !missingVisual && assessment.label === 'trusted' && analysis.status === 'completed' &&
-      trace.trusted_eligible === true && assessment.main_message_assessed === true &&
-      materialIds.every(id => claimsById.get(id)?.assessment?.label === 'supported');
-    const warning = assessment.label === 'misinformation' && ['completed', 'partial'].includes(analysis.status) &&
-      trace.misinformation_eligible === true && trace.contradicted_central_claim_ids?.some(id =>
-        materialIds.includes(id) && claimsById.get(id)?.assessment?.label === 'contradicted');
+    // v0.5: the backend's public badge decides; older responses fall back to the label.
+    const badge = assessment.badge ?? ({ trusted: 'trusted', misinformation: 'misinformation' }[assessment.label] ?? 'none');
+    // When the backend sends a badge, its code-owned verdict policy has already applied every gate
+    // (source count, evidence mode, strictness). Re-checking public_evidence_verified here hid every
+    // badge whenever source verification was off or POLICY_MODE=model.
+    const backendBadge = typeof assessment.badge === 'string';
+    const trusted = !missingVisual && badge === 'trusted' && analysis.status === 'completed' && (backendBadge ||
+      (trace.trusted_eligible === true && assessment.main_message_assessed === true &&
+      materialIds.every(id => claimsById.get(id)?.assessment?.label === 'supported' && publicEvidence(id))));
+    const warning = ['misinformation', 'misleading'].includes(badge) && ['completed', 'partial'].includes(analysis.status) &&
+      (backendBadge || (trace.misinformation_eligible === true && trace.contradicted_central_claim_ids?.some(id =>
+        materialIds.includes(id) && claimsById.get(id)?.assessment?.label === 'contradicted' && publicEvidence(id))));
     if (!trusted && !warning) return inconclusive();
     const reasonCode = trusted ? 'central_claim_supported' : 'central_claim_contradicted';
-    const reasons = (assessment.reasons ?? []).filter(reason => reason.code === reasonCode && reason.direct_match === true);
+    const extraCode = badge === 'misleading' ? 'conclusion_contradicted' : null;
+    // Peripheral errors, outdated or unchecked claims stay visible in the details panel.
+    const detailCodes = new Set([reasonCode, extraCode, 'secondary_claim_contradicted', 'time_sensitive'].filter(Boolean));
+    const reasons = (assessment.reasons ?? []).filter(reason => detailCodes.has(reason.code) &&
+      (reason.code !== reasonCode || reason.direct_match === true));
     const claimText = new Map(analysis.claims.map(claim => [claim.claim_id, claim.text]));
     const evidence = new Map(analysis.claims.flatMap(claim =>
       (claim.evidence ?? []).map(source => [source.evidence_id, source])));
@@ -120,8 +135,9 @@
           .map(({ title, url }) => ({ title, url })),
       })),
       limitations: assessment.limitations ?? [],
-      color: assessment.label === 'trusted' ? 'green' : 'red',
-      text: strictBadges ? (trusted ? 'Trusted' : 'Misinformation detected') : copy.finding(assessment.label),
+      color: trusted ? 'green' : badge === 'misleading' ? 'orange' : 'red',
+      text: strictBadges ? (trusted ? 'Trusted' : badge === 'misleading' ? 'Misleading' : 'Misinformation detected')
+        : copy.finding(trusted ? 'trusted' : badge),
       explanation: assessment.rationale ?? assessment.reason ?? '',
     };
   }

@@ -145,10 +145,12 @@ async function runProvider(ctx, stage, p, parentSignal) {
     const val = ctx.video.signals[p.requires_signal];
     return skipProvider(ctx, p, val == null ? `signal_unknown:${p.requires_signal}` : `signal_false:${p.requires_signal}`), { outcome: 'skipped' };
   }
-  if (parentSignal?.aborted) return skipProvider(ctx, p, 'visit_ended'), { outcome: 'skipped' };
+  const prior = ctx.video.artifacts[p.id];
+  if (ctx.reuseArtifacts && ['ok', 'none'].includes(prior?.status)) return { outcome: prior.status };
+  if (parentSignal?.aborted || ctx.allowStage?.() === false) return skipProvider(ctx, p, 'visit_ended'), { outcome: 'skipped' };
   const art = artifactFor(ctx, p);
   const release = await ctx.limiter.acquire(`ext:${p.id}`, ext.maxConcurrent ?? Infinity);
-  if (parentSignal?.aborted) {
+  if (parentSignal?.aborted || ctx.allowStage?.() === false) {
     release();
     return skipProvider(ctx, p, 'visit_ended'), { outcome: 'skipped' };
   }
@@ -164,7 +166,7 @@ async function runProvider(ctx, stage, p, parentSignal) {
   let res;
   try {
     const runP = Promise.resolve().then(() =>
-      ext.run(ctx.video, { signal, clock: ctx.clock, getUrls: () => ctx.store.getUrls(ctx.video.video_id), getSettings: ctx.getSettings })
+      ctx.allowStage?.() === false ? { outcome: 'aborted', reason: 'visit_ended' } : ext.run(ctx.video, { signal, clock: ctx.clock, getUrls: () => ctx.store.getUrls(ctx.video.video_id), getSettings: ctx.getSettings })
     );
     runP.catch(() => {}); // a late rejection after a timeout must not become unhandled
     const racers = [

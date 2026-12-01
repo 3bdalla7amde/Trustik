@@ -11,6 +11,7 @@ import { newTimings, mark, round1, addRunMarker } from './timing.js';
 import { createLimiter } from './limiter.js';
 import { realClock } from './clock.js';
 import { orderVideos } from './video-order.js';
+import { DEFAULT_SETTINGS } from './settings.js';
 import { publicationTime } from './sanitize.js';
 import '../ui/assessment-copy.js';
 import '../reliability-banner/placement.js';
@@ -18,7 +19,7 @@ import '../reliability-banner/placement.js';
 const MAX_PROVENANCE = 50;
 const ANALYSIS_MARKS = ['analyze_sent', 'analyze_received', 'result_ready'];
 
-export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer = null, clock = realClock, getSettings = () => ({}), notify = () => {}, log = () => {}, isInFeed = () => true, feedRank = () => 0, onVisual = null, onVisitChange = null, onPrimaryLocal = null, dashboard = null }) {
+export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer = null, clock = realClock, getSettings = () => ({}), notify = () => {}, log = () => {}, isInFeed = () => true, feedRank = () => 0, feedOrder = () => orderVideos(store.all()).map(rec => rec.video_id), onVisual = null, onVisitChange = null, dashboard = null, onDeferred = () => {} }) {
   validatePlan(plan);
   const limiter = createLimiter();
   const runtime = new Map(); // video_id -> { t0, reruns, running }
@@ -42,32 +43,78 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     [...dashboardVisits.entries()].find(([, value]) => value.video_id === id)) => active
     ? [id, active[0], active[1].visit_generation, active[1].session_id].join(':')
     : id + ':preload';
+  function dashboardBadge(row, rec, result) {
+    const candidate = { ...rec, analysis: result, status: result.status };
+    const placement = globalThis.TikTrustBannerPlacement;
+    const strict = placement.display({ ...candidate, v04: true }, rec.video_id);
+    const legacy = placement.display({ ...candidate, v04: false }, rec.video_id);
+    dashboard.emit(row, 'badge', strict ? 'done' : 'nobadge', strict?.text, {
+      ...(legacy?.text ? { legacy: legacy.text } : {}),
+      ...(result.video_assessment?.label
+        ? { meta: globalThis.TikTrustAssessmentCopy.finding(result.video_assessment.label, result.video_assessment) } : {}),
+    });
+  }
+  // A stored video returning in a new feed is not analyzed again: show its outcome, marked as saved.
+  function dashboardSaved(row, rec) {
+    const saved = (stage, state) => dashboard.emit(row, stage, state, 'saved result');
+    const stage = { native_captions: 'captions', asr: 'asr', ocr: 'ocr' }[rec.transcript?.source];
+    if (stage) saved(stage, 'done');
+    else if (rec.status === 'no_transcript') saved('captions', 'na');
+    const result = rec.analysis;
+    if (!result || result.mock) return;
+    if (result.status === 'failed') return saved('extract', 'failed');
+    if (!['completed', 'partial', 'no_checkable_claims'].includes(result.status)) return;
+    saved('extract', 'done');
+    if (result.status !== 'no_checkable_claims') saved('analysis', 'done');
+    dashboardBadge(row, rec, result);
+  }
   const canUpdate = job => matchesVisit(job, visits.get(job?.tab));
   const view = (rec, tab) => {
     if (!rec || !adaptive() || tab == null) return rec;
     const value = visits.get(tab);
-    const analysis = matchesVisit(rec.analysis_visit, value) ? rec.analysis : null;
+    const analysis = value?.video_id === rec.video_id ? rec.analysis : null;
     const analysis_progress = matchesVisit(paid.get(rec.video_id)?.visit, value) ? rec.analysis_progress : null;
     const visible = { ...rec, analysis, analysis_progress };
-    if (visible.visual_coverage?.visit && !matchesVisit(visible.visual_coverage.visit, value)) delete visible.visual_coverage;
+    if (visible.visual_coverage?.visit && value?.video_id !== rec.video_id) delete visible.visual_coverage;
     delete visible.stale_analysis;
-    visible.status = deriveStatus(visible, { analyzerEnabled: analyzerEnabled() });
+    visible.status = deriveStatus(visible, { analyzerEnabled: analyzerEnabled() && !expired(rec.video_id) });
     return visible;
   };
   const forecast = (id, field) => [...visits.values()].some(visit => visit[field]?.includes(id));
+  let retained = new Set();
+  let behind = new Set();
+  function updateRetention() {
+    retained = new Set();
+    behind = new Set();
+    const limit = getSettings().backwardRetentionVideos ?? DEFAULT_SETTINGS.backwardRetentionVideos;
+    for (const [tab, visit] of visits) {
+      const ids = feedOrder(tab);
+      const index = ids.indexOf(visit.video_id ?? visit.retention_anchor_id);
+      if (!visit.video_id && index >= 0) retained.add(ids[index]);
+      for (let i = 0; i < index; i++) (index - i <= limit ? retained : behind).add(ids[i]);
+    }
+  }
+  const expired = id => behind.has(id) && !retained.has(id) && !current(id) &&
+    !forecast(id, 'shadow_extraction_ids') && !forecast(id, 'shadow_analysis_ids');
+  const next = id => [...visits.values()].some(visit => visit.shadow_analysis_ids?.[0] === id);
+  const priority = id => current(id) ? 3 : next(id) ? 2 :
+    forecast(id, 'shadow_analysis_ids') || retained.has(id) ? 1 : 0;
+  const retainedPaid = id => retained.has(id) && (runtime.get(id)?.requested || runtime.get(id)?.paidForecast);
   const shouldPay = id => current(id) || manual.has(id) ||
-    (Date.now() >= quotaUntil && forecast(id, 'shadow_analysis_ids'));
+    (Date.now() >= quotaUntil && (retainedPaid(id) || forecast(id, 'shadow_analysis_ids')));
 
   function dispatchLocal() {
     if (!adaptive()) return;
     const candidates = orderVideos(store.all()).filter(rec =>
       isInFeed(rec.video_id) && !rec.transcript && !local.has(rec.video_id) &&
-      (current(rec.video_id) || forecast(rec.video_id, 'shadow_extraction_ids')) &&
+      (current(rec.video_id) || (retained.has(rec.video_id) && runtime.get(rec.video_id)?.requested) ||
+        forecast(rec.video_id, 'shadow_extraction_ids')) &&
       (!runtime.get(rec.video_id)?.attempted || (current(rec.video_id) && !runtime.get(rec.video_id)?.activeAttempted)));
-    candidates.sort((a, b) => Number(current(b.video_id)) - Number(current(a.video_id)));
+    candidates.sort((a, b) => priority(b.video_id) - priority(a.video_id));
     for (const rec of candidates) {
       const capacity = getSettings().videoConcurrency || 4;
-      if (local.size >= capacity || (!current(rec.video_id) && local.size >= Math.max(0, capacity - 1))) break;
+      if (local.size >= capacity) break;
+      if (!current(rec.video_id) && !retained.has(rec.video_id) && local.size >= capacity - 1) break;
       startVideo(rec);
     }
   }
@@ -76,7 +123,7 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     if (!getSettings().enableDashboardEvents || !dashboard) return;
     const previous = dashboardVisits.get(tab);
     if (matchesVisit(previous, value)) return;
-    if (previous?.video_id) dashboard.skip(dashboardId(previous.video_id, [tab, previous]), observedAt);
+    if (!adaptive() && previous?.video_id) dashboard.skip(dashboardId(previous.video_id, [tab, previous]), observedAt);
     if (value?.video_id) {
       dashboardVisits.set(tab, value);
       dashboard.emit(dashboardId(value.video_id, [tab, value]), 'feed', 'done', undefined, undefined, observedAt);
@@ -87,29 +134,51 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
 
   function visit(tab, value, observedAt) {
     dashboardVisit(tab, value, observedAt);
-    if (value) visits.set(tab, value);
-    else visits.delete(tab);
+    if (value) {
+      const previous = visits.get(tab);
+      const anchor = value.video_id ?? previous?.video_id ?? previous?.retention_anchor_id;
+      visits.set(tab, value.video_id ? value : { ...value, retention_anchor_id: anchor });
+      for (const id of value.shadow_analysis_ids ?? []) rt(id).paidForecast = true;
+    } else visits.delete(tab);
+    updateRetention();
+    for (const id of analysisQueue) {
+      if (expired(id) && !store.get(id)?.pending_analysis?.cancel_only) {
+        manual.delete(id);
+        analysisQueue.delete(id);
+        const record = store.get(id);
+        if (record) changed(record);
+      }
+    }
     for (const [id, controller] of local) {
-      if (current(id)) controller.activeVisit = true;
-      else if (controller.activeVisit || !forecast(id, 'shadow_extraction_ids')) controller.abort();
+      if (current(id)) {
+        controller.activeVisit = rt(id).activeAttempted = true;
+        controller.expired = false;
+      } else if (retained.has(id)) {
+        controller.expired = false;
+      } else if (expired(id)) {
+        controller.expired = true;
+      } else if (!forecast(id, 'shadow_extraction_ids')) controller.abort();
     }
     for (const [id, controller] of paid) {
-      if (controller.visit) {
-        if (!canUpdate(controller.visit)) controller.abort();
-      } else if (value?.video_id === id && !controller.signal.aborted) {
-        controller.visit = { ...value, tab };
-      } else if (!forecast(id, 'shadow_analysis_ids')) controller.abort();
+      const active = activeVisit(id);
+      if (active && !controller.signal.aborted) {
+        controller.visit = { ...active[1], tab: active[0] };
+      } else if (!retained.has(id) && !forecast(id, 'shadow_analysis_ids')) {
+        if (!controller.signal.aborted && controller.dashboardRow) dashboard.skip(controller.dashboardRow, observedAt);
+        controller.abort();
+      }
     }
-    onVisitChange?.(current);
+    onVisitChange?.(current, id => current(id) || retained.has(id));
     const rec = value && store.get(value.video_id);
-    if (rec?.analysis_visit && !matchesVisit(rec.analysis_visit, value) &&
-        !canUpdate(rec.analysis_visit)) {
-      rec.stale_analysis = { visit: rec.analysis_visit, result: rec.analysis };
-      clearAnalysis(rec);
-    }
-    if (rec?.visual_coverage?.visit && !canUpdate(rec.visual_coverage.visit)) {
-      delete rec.visual_coverage;
-      store.touch(rec.video_id);
+    if (rec) {
+      rt(rec.video_id).requested = true;
+      if (!rec.analysis && ['completed', 'no_checkable_claims'].includes(rec.stale_analysis?.result?.status)) {
+        rec.analysis = rec.stale_analysis.result;
+        delete rec.stale_analysis;
+        changed(rec);
+      }
+      const context = rec.analysis?.extraction?.visual_context;
+      if (context?.needs_visual_context) onVisual?.(rec, context, undefined, getSettings().enableDashboardEvents && dashboard ? dashboardId(rec.video_id) : null);
     }
     if (rec?.transcript && !rec.analysis) startAnalysis(rec);
     dispatchLocal();
@@ -130,7 +199,7 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
   function changed(rec, publish = true) {
     const settings = getSettings();
     if (settings.enableMultimodalFallback || settings.enableVisualEnrichment || adaptive()) rec.v04 = true;
-    rec.status = deriveStatus(rec, { analyzerEnabled: analyzerEnabled() });
+    rec.status = deriveStatus(rec, { analyzerEnabled: analyzerEnabled() && (!adaptive() || !expired(rec.video_id)) });
     store.touch(rec.video_id);
     if (publish) notify(rec);
   }
@@ -175,7 +244,6 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     const r = rt(rec.video_id);
     r.t0 = clock.now();
     r.running = true;
-    onPrimaryLocal?.();
     let controller;
     if (adaptive()) {
       controller = new AbortController();
@@ -188,7 +256,9 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     const ctx = {
       plan, video: rec, registry, clock, limiter, store, getSettings,
       t: tOf(rec.video_id), signal: controller?.signal,
-      allowMedia: () => !adaptive() || current(rec.video_id),
+      allowStage: () => !controller?.expired,
+      reuseArtifacts: r.interrupted || Object.values(rec.artifacts).some(artifact => artifact.reason === 'visit_ended'),
+      allowMedia: () => !adaptive() || current(rec.video_id) || (controller.activeVisit && retained.has(rec.video_id)),
       hooks: { update: () => changed(rec), transcript: () => onTranscript(rec),
         dashboard: row ? (stage, state, note) => dashboard.emit(row, stage, state, note) : undefined },
     };
@@ -200,6 +270,11 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
         })
         .finally(() => {
           r.running = false;
+          r.interrupted = !!controller?.expired;
+          if (r.interrupted && !rec.transcript) {
+            r.attempted = false;
+            r.activeAttempted = false;
+          }
           if (controller?.signal.aborted && !rec.transcript) {
             r.activeAttempted = false;
             rec.artifacts = {};
@@ -207,7 +282,7 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
           if (local.get(rec.video_id) === controller) local.delete(rec.video_id);
           // After a reset() this record may be an orphan whose id has since been re-ingested:
           // only the record the store currently owns may clean up shared per-id state.
-          if (store.get(rec.video_id) === rec) store.delUrls(rec.video_id); // caption URLs are short-lived
+          if (store.get(rec.video_id) === rec && !r.interrupted && !controller?.signal.aborted) store.delUrls(rec.video_id); // caption URLs are short-lived
           changed(rec);
           dispatchLocal();
           scheduleAnalysis();
@@ -222,9 +297,10 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
 
   function startAnalysis(rec) {
     const id = rec.video_id;
-    if (!isInFeed(id) || activeAnalyses.has(id) || analysisQueue.has(id) || rec.analysis || !rec.transcript || !analyzerEnabled()) return false;
-    if (adaptive() && analysisQueue.size >= 128) {
-      if (!current(id) && !manual.has(id)) return false;
+    if ((!rec.pending_analysis?.cancel_only && (!isInFeed(id) || adaptive() && expired(id))) ||
+        activeAnalyses.has(id) || analysisQueue.has(id) || rec.analysis || !rec.transcript || !analyzerEnabled()) return false;
+    if (analysisQueue.size >= 128) {
+      if (!current(id) && !next(id) && !manual.has(id)) return false;
       const speculative = [...analysisQueue].reverse().find(queued => !current(queued) && !manual.has(queued));
       if (!speculative) return false;
       analysisQueue.delete(speculative);
@@ -245,8 +321,7 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     return extracting < limit;
   }
 
-  // Starts queued analyses in feed order while there is capacity. A higher-ranked video that is
-  // still fetching its captions holds the queue briefly, so earlier videos are never overtaken.
+  // Rank ready work only. An unfinished caption fetch must not hold an analysis slot idle.
   function scheduleAnalysis() {
     if (dispatchScheduled || !analysisQueue.size || !hasAnalysisCapacity()) return;
     dispatchScheduled = true;
@@ -260,21 +335,34 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
         analysisQueue.clear();
         return;
       }
-      for (const id of analysisQueue) if (!store.get(id) || !isInFeed(id)) analysisQueue.delete(id);
+      for (const id of analysisQueue) {
+        const rec = store.get(id);
+        if (!rec || !isInFeed(id) && !rec.pending_analysis?.cancel_only) analysisQueue.delete(id);
+      }
       // Rank each record once: calling feedRank inside the comparator is O(n log n) lookups.
-      const ranked = orderVideos(store.all()).filter(rec => isInFeed(rec.video_id))
+      const ranked = orderVideos(store.all()).filter(rec => analysisQueue.has(rec.video_id))
         .map(rec => ({ rec, rank: feedRank(rec.video_id) }))
         .sort((a, b) => a.rank - b.rank);
-      if (adaptive()) ranked.sort((a, b) => Number(current(b.rec.video_id)) - Number(current(a.rec.video_id)));
+      const shown = new Set([...dashboardVisits.values()].map(visit => visit.video_id));
+      const rankPriority = id => adaptive() ? priority(id) : Number(shown.has(id));
+      ranked.sort((a, b) => rankPriority(b.rec.video_id) - rankPriority(a.rec.video_id));
       for (const { rec } of ranked) {
         if (!hasAnalysisCapacity()) return;
         const id = rec.video_id;
-        // Wait for higher-ranked caption jobs to resolve before choosing a video.
-        if (adaptive()) {
+        if (rec.pending_analysis?.retry_at > Date.now()) continue;
+        if (!rec.pending_analysis?.cancel_only && !current(id) && !manual.has(id) && Date.now() < quotaUntil) continue;
+        if (adaptive() && !rec.pending_analysis?.cancel_only) {
           if (!shouldPay(id)) continue;
-          if (!current(id) && !manual.has(id) &&
-              (analysisLimit() <= 1 || activeAnalyses.size >= analysisLimit() - 1)) continue;
-        } else if (!rec.transcript && runtime.get(id)?.running) return;
+          if (!current(id) && !manual.has(id)) {
+            const reserved = activeAnalyses.size >= analysisLimit() - 1;
+            const activeNeedsSlot = [...visits.values()].some(visit => {
+              const active = store.get(visit.video_id);
+              return active && !active.analysis && !activeAnalyses.has(visit.video_id) &&
+                (active.transcript || local.has(visit.video_id));
+            });
+            if (reserved && (activeNeedsSlot || (!retained.has(id) && !next(id)))) continue;
+          }
+        }
         if (!analysisQueue.delete(id)) continue;
         track(runAnalysis(rec));
       }
@@ -293,18 +381,27 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
     }
     manual.delete(id);
     const dashboardRow = getSettings().enableDashboardEvents && dashboard ? dashboardId(id) : null;
+    if (controller) controller.dashboardRow = dashboardRow;
     if (dashboardRow) {
       dashboard.emit(dashboardRow, 'extract', 'queued');
       dashboard.observe(dashboardRow);
     }
     const t = tOf(id);
+    let deferred = false;
     try {
       mark(rec, 'analyze_sent', t());
-      if (controller) rec.timings.analysis_queue_ms = round1(clock.now() - (rt(id).analysisQueuedAt ?? clock.now()));
+      rec.timings.analysis_queue_ms = round1(clock.now() - (rt(id).analysisQueuedAt ?? clock.now()));
       changed(rec);
       const started = clock.now();
       const result = await analyzer.analyze(rec, {
+        async onSubmission(submission) {
+          if (mine !== epoch) return;
+          rec.pending_analysis = { ...submission, recovery_count: rec.pending_analysis?.recovery_count ?? 0 };
+          store.touch(id);
+          try { await store.flush(); } catch (error) { log('analysis_recovery_persist_failed', id, error); }
+        },
         visitSignal: controller?.signal,
+        priority: () => ['background', 'preload', 'next', 'active'][priority(id)],
         onDashboardStage: dashboardRow ? (stage, state, time, note) =>
           dashboard.serverStage(dashboardRow, stage, state, time, note) : undefined,
         visit: controller?.visit,
@@ -320,39 +417,44 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       mark(rec, 'analyze_received', t());
       if (result.error?.category === 'rate_limit' ||
           result.pipeline_stages?.some(stage => stage.error_category === 'rate_limit')) {
-        quotaUntil = Date.now() + Math.max(60_000, result.error?.retry_after_ms ?? 0);
+        quotaUntil = Date.now() + (result.error?.retry_after_ms ?? 60_000);
+        onDeferred(quotaUntil);
       }
-      if (controller && (controller.signal.aborted || !canUpdate(controller.visit))) {
-        if (result.error?.code !== 'visit_skipped') {
-          rec.stale_analysis = { visit: controller.visit ?? null, result };
-        }
+      if (result.transport_deferred && rec.pending_analysis &&
+          (!controller?.signal.aborted || rec.pending_analysis.cancel_only)) {
+        deferred = true;
+        const count = ++rec.pending_analysis.recovery_count;
+        rec.pending_analysis.retry_at = Date.now() + Math.min(30000, 5000 * 2 ** count);
+        analysisQueue.add(id);
+        onDeferred(rec.pending_analysis.retry_at);
+        return;
+      }
+      if (rec.pending_analysis?.cancel_only) {
+        clearAnalysis(rec);
+        return;
+      }
+      if (controller?.signal.aborted &&
+          !['completed', 'no_checkable_claims'].includes(result.status)) {
         clearAnalysis(rec);
         return;
       }
       rec.analysis = result;
       if (dashboardRow && !result.mock) {
-        const candidate = { ...rec, analysis: result, status: result.status };
-        const placement = globalThis.TikTrustBannerPlacement;
-        const strict = placement.display({ ...candidate, v04: true }, id);
-        const legacy = placement.display({ ...candidate, v04: false }, id);
-        dashboard.emit(dashboardRow, 'badge', strict ? 'done' : 'nobadge', strict?.text, {
-          ...(legacy?.text ? { legacy: legacy.text } : {}),
-          ...(result.video_assessment?.label
-            ? { meta: globalThis.TikTrustAssessmentCopy.finding(result.video_assessment.label) } : {}),
-        });
+        dashboardBadge(dashboardRow, rec, result);
       }
       if (controller) rec.analysis_visit = controller.visit;
-      if (result.extraction?.visual_context?.needs_visual_context) {
+      if (result.extraction?.visual_context?.needs_visual_context &&
+          (!controller || current(id) || retained.has(id))) {
         onVisual?.(rec, result.extraction.visual_context, controller?.signal, dashboardRow);
       }
       mark(rec, 'result_ready', t());
     } catch (error) {
-      if (mine !== epoch || controller?.signal.aborted) return;
-      log('analysis_error', id, error);
-      if (controller && !canUpdate(controller.visit)) {
+      if (mine !== epoch) return;
+      if (controller?.signal.aborted) {
         clearAnalysis(rec);
         return;
       }
+      log('analysis_error', id, error);
       if (controller) rec.analysis_visit = controller.visit;
       rec.analysis = {
         status: 'failed', claims: [],
@@ -360,9 +462,11 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       };
     } finally {
       if (mine === epoch) {
+        if (!deferred) delete rec.pending_analysis;
         activeAnalyses.delete(id);
         paid.delete(id);
-        if (controller && !rec.analysis && current(id)) {
+        rec.analysis_progress = null;
+        if (!deferred && controller && !rec.analysis && current(id)) {
           clearAnalysis(rec);
           startAnalysis(rec);
         }
@@ -374,7 +478,7 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
 
   function analyzeSaved(id) {
     const record = store.get(id);
-    if (!record) return false;
+    if (!record || (adaptive() && expired(id))) return false;
     if (adaptive() && record.transcript && !record.analysis) manual.add(id);
     const queued = startAnalysis(record);
     scheduleAnalysis();
@@ -392,19 +496,26 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
   function ingest(items) {
     let created = 0;
     let merged = 0;
+    const showInDashboard = (rec, item) => {
+      const row = dashboardId(rec.video_id);
+      if (!dashboard || !getSettings().enableDashboardEvents || dashboard.has?.(rec.video_id)) return false;
+      dashboard.emit(row, 'feed', 'done', undefined, {
+        kind: rec.metadata?.video_type === 'photo_carousel' ? 'carousel' : 'video',
+      }, item.provenance?.received_at > 0 ? item.provenance.received_at / 1000 : undefined);
+      return true;
+    };
     for (const item of items) {
       const existing = store.get(item.video_id);
       if (!existing) {
         const rec = newRecord(item);
         store.create(rec);
-        dashboard?.emit(dashboardId(rec.video_id), 'feed', 'done', undefined, {
-          kind: rec.metadata.video_type === 'photo_carousel' ? 'carousel' : 'video',
-        }, item.provenance.received_at > 0 ? item.provenance.received_at / 1000 : undefined);
+        showInDashboard(rec, item);
         store.putUrls(rec.video_id, item.track_urls);
         created++;
         if (!adaptive()) startVideo(rec);
         continue;
       }
+      if (showInDashboard(existing, item)) dashboardSaved(dashboardId(existing.video_id), existing);
       const p = item.provenance;
       const dup = existing.provenance.some((x) => x.batch_id === p.batch_id && x.item_index === p.item_index);
       if (dup) continue;
@@ -445,10 +556,16 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
   }
 
   function resume(savedVisits = []) {
-    for (const [tab, value] of savedVisits) visits.set(tab, value);
+    for (const [tab, value] of savedVisits) {
+      visits.set(tab, value);
+      if (value.video_id) rt(value.video_id).requested = true;
+      for (const id of value.shadow_analysis_ids ?? []) rt(id).paidForecast = true;
+    }
+    updateRetention();
     for (const rec of store.all()) {
       if (runtime.get(rec.video_id)?.running || activeAnalyses.has(rec.video_id)) continue;
       if (!['discovered', 'extracting', 'analysis_queued', 'analyzing'].includes(rec.status)) continue;
+      if (rec.pending_analysis?.retry_at > Date.now()) onDeferred(rec.pending_analysis.retry_at);
       addRunMarker(rec, 'worker_restart');
       if (!rec.transcript) {
         rec.artifacts = {};
@@ -460,12 +577,12 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       }
     }
     dispatchLocal();
-    if (adaptive()) scheduleAnalysis();
+    scheduleAnalysis();
   }
 
   function retryAnalysis(id) {
     const rec = store.get(id);
-    if (!rec || !rec.transcript || !analyzerEnabled() || activeAnalyses.has(id) || analysisQueue.has(id)) return false;
+    if (!rec || (adaptive() && expired(id)) || !rec.transcript || !analyzerEnabled() || activeAnalyses.has(id) || analysisQueue.has(id)) return false;
     if (!(rec.analysis && rec.analysis.status === 'failed')) return false;
     addRunMarker(rec, 'analysis_retried');
     clearAnalysis(rec);
@@ -511,6 +628,7 @@ export function createPipeline({ store, registry, plan = DEFAULT_PLAN, analyzer 
       paid.clear();
       manual.clear();
       visits.clear();
+      updateRetention();
       dashboardVisits.clear();
       analysisQueue.clear();
       activeAnalyses.clear();

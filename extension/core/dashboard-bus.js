@@ -7,6 +7,7 @@ const paid = ['extract', 'serper', 'analysis'];
 export function createDashboardBus({ enabled = () => false, publish = () => {}, clock = () => (performance.timeOrigin + performance.now()) / 1000 } = {}) {
   const events = [];
   const rows = new Map();
+  const retired = new Set(); // rows removed by a reset: their late events are dropped until the feed shows them again
   let start;
   function append(video, stage, state, note, details, time = clock()) {
     const event = { t: Math.max(0, time - (start ?? time)), video, stage, state,
@@ -55,6 +56,16 @@ export function createDashboardBus({ enabled = () => false, publish = () => {}, 
       }
     },
     events: () => events.slice().sort((a, b) => a.t - b.t),
+    // Forget every row. newFeed also silences work left over from the old feed; without it, videos
+    // still in progress reappear with their next event.
+    reset({ newFeed = false } = {}) {
+      if (newFeed) for (const row of [...rows.keys(), ...events.map(event => event.video)]) retired.add(row);
+      rows.clear();
+      events.length = 0;
+      start = undefined;
+    },
+    // Any visible row for this video ID.
+    has: id => [...rows.keys()].some(row => row.split(':')[0] === id) || events.some(event => event.video.split(':')[0] === id),
     snapshot: () => ({ start, events: events.slice() }),
     restore(snapshot) {
       if (start !== undefined || !Number.isFinite(snapshot?.start) || !Array.isArray(snapshot.events)) return;
@@ -65,6 +76,10 @@ export function createDashboardBus({ enabled = () => false, publish = () => {}, 
     },
     emit(video, stage, state, note, details, time = clock()) {
       if (!enabled() || !video) return;
+      if (retired.has(video)) {
+        if (stage !== 'feed') return;
+        retired.delete(video);
+      }
       const row = rows.get(video) ?? { states: new Map(), running: new Map(), skipped: false };
       if (row.skipRequested && local.includes(stage)) return;
       if (row.observing && stage === 'badge') {

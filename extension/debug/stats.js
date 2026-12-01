@@ -169,6 +169,23 @@ export function measure(records) {
         claims: claims.length,
         processing: counts(results.map(a => a.status)),
         labels: counts(results.map(a => a.video_assessment?.label ?? 'No assessment')),
+        badges: counts(results.map(a => a.video_assessment?.badge ?? 'No badge field (older backend)')),
+        verdict: (() => {
+          const reasons = results.flatMap(a => a.video_assessment?.reasons ?? []);
+          const stages = fresh.flatMap(a => a.pipeline_stages ?? []);
+          const scholar = stages.filter(s => s.stage_id?.startsWith('scholar_search') && s.status !== 'skipped');
+          return {
+            misleadingConclusion: reasons.filter(r => r.code === 'conclusion_contradicted').length,
+            trustedWithSideError: results.filter(a => a.video_assessment?.badge === 'trusted' &&
+              a.video_assessment?.label === 'trusted_with_minor_misinformation').length,
+            outdated: reasons.filter(r => r.code === 'time_sensitive').length,
+            scholarLookups: scholar.length,
+            scholarFailures: scholar.filter(s => ['failed', 'timeout'].includes(s.status)).length,
+            requiredSources: counts(claims.map(c => c.assessment?.policy_trace?.min_independent_web_sources)
+              .filter(n => n != null).map(n => `${n} sources`)),
+            llmFailures: counts(results.filter(a => a.error?.code).map(a => a.error.message?.match(/\((\w+)\)/)?.[1] ?? a.error.code)),
+          };
+        })(),
         lookups: counts(claims.map(c => c.fact_check?.state ?? 'Unknown')),
         claimLabels: counts(claims.map(c => c.assessment?.label ?? 'No assessment')),
         relevantClaims: claims.filter(c => c.evidence?.some(e => e.kind === 'published_review' && e.relevance === 'relevant')).length,

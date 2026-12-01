@@ -11,10 +11,10 @@ const NONINT=['extract','serper','analysis'];   // paid/in-flight calls are neve
 const GROUPS=[
  {t:'1 · Content acquisition',sub:'local: browser + loopback',c:'var(--cyan)',st:['feed','captions','asr','ocr']},
  {t:'2 · Claim extraction',sub:'Gemini, call 1',c:'var(--pink)',st:['extract']},
- {t:'3 · Evidence retrieval',sub:'Serper · httpx · Crawl4AI',c:'var(--vio)',st:['serper','fetch','crawl']},
+ {t:'3 · Evidence retrieval',sub:'Serper web + Scholar · trafilatura · Crawl4AI fallback',c:'var(--vio)',st:['serper','fetch','crawl']},
  {t:'4 · Claim analysis',sub:'Gemini, call 2',c:'var(--pink)',st:['analysis']},
- {t:'5 · Verdict',sub:'two-badge policy',c:'#ffffff',st:['badge']}];
-const STAGE_NAMES={feed:['Feed capture','TikTok page'],captions:['Native captions','TikTok track'],asr:['Speech recognition','local Whisper'],ocr:['Text recognition','local OCR'],extract:['Claims extracted','central claims'],serper:['Web search','Serper'],fetch:['Page fetch','httpx'],crawl:['Page text','Crawl4AI (optional)'],analysis:['Evidence analysis','per claim'],badge:['Verdict','badge policy']};
+ {t:'5 · Verdict',sub:'three-badge policy',c:'#ffffff',st:['badge']}];
+const STAGE_NAMES={feed:['Feed capture','TikTok page'],captions:['Native captions','TikTok track'],asr:['Speech recognition','local Whisper'],ocr:['Text recognition','local OCR'],extract:['Claims extracted','central claims'],serper:['Web search','Serper + Scholar'],fetch:['Page fetch','httpx / curl_cffi'],crawl:['Page text','trafilatura, Crawl4AI fallback'],analysis:['Evidence analysis','per claim'],badge:['Verdict','badge policy']};
 const STATE_NAMES={queued:'Queued',running:'In progress',done:'Complete',failed:'Error',skipped:'Skipped',fallback:'Fallback',na:'Not required',nobadge:'Withheld',idle:'–'};
 const VIDEOS={A:['Video A','video','has native captions'],B:['Video B','video','no native captions'],C:['Video C','carousel','photo post, 6 slides'],D:['Video D','video','viewer scrolled past'],E:['Video E','video','left during analysis']};
 /* [t, video, stage, state, note] */
@@ -40,7 +40,7 @@ const SAMPLE=RAW.map(([t,video,stage,state,note])=>({t,video,stage,state,note,..
 let strict=true;
 let events=SAMPLE.slice(), mode='replay', now=0, playing=false, speed=1, last=0;
 let pendingFrame=false, gridDirty=true, paintedCount=-1;
-let reconnect=()=>{};
+let resetLive=()=>{};
 let replay=SAMPLE.slice(), imported=null;
 const live=[];
 const END=()=>replay.at(-1)?.t ?? 0;
@@ -83,7 +83,17 @@ function compute(T){
       if(e.stage==='analysis' && e.note?.startsWith('Assessment: ')){
         v.assessment=e.note.slice('Assessment: '.length);
       } else {
-        v.stages[e.stage]={state:e.state,note:e.note||'',legacy:e.legacy,assessment:e.stage==='badge'?e.meta:undefined};
+        // Remember when a stage started so finished cells can show how long it took.
+        // A stage can run several times per video (one search or page fetch per claim), so pair each
+        // finish with the oldest unfinished start instead of the very first start.
+        v.started=v.started||{};
+        const open=v.started[e.stage]=v.started[e.stage]||[];
+        if(e.state==='running') open.push(e.t);
+        const began=['done','failed','fallback'].includes(e.state) ? open.shift() : undefined;
+        const dur=began!=null ? e.t-began : null;
+        const timing=dur!=null ? (dur<1 ? Math.round(dur*1000)+' ms' : dur.toFixed(1)+' s') : '';
+        const detail=e.stage==='badge' ? (e.note||'') : [e.note, timing].filter(Boolean).join(' · ');
+        v.stages[e.stage]={state:e.state,note:detail,legacy:e.legacy,assessment:e.stage==='badge'?e.meta:undefined};
       }
       if((e.stage==='extract'||e.stage==='analysis')&&e.state==='running'){calls++;v.called[e.stage]=true;}
       if(e.stage==='serper'&&e.state==='running') searches++;
@@ -135,7 +145,7 @@ function render(){
         const assessment=v.assessment || badge?.assessment || c.note || badge?.legacy;
         if(assessment){name=assessment;c={...c,note:''};}
       }
-      if(s==='badge'&&c.state==='done'){cls=/misinfo/i.test(c.note)?'b-misinfo':'b-trusted';name=c.note;}
+      if(s==='badge'&&c.state==='done'){cls=/misinfo/i.test(c.note)?'b-misinfo':/mislead/i.test(c.note)?'b-misleading':'b-trusted';name=c.note;}
       else if(s==='badge'&&c.state==='nobadge'){ if(strict){name='No badge';} else {name=c.legacy||'Assessment inconclusive'; c={...c,note:'neutral status badge'};} }
       else if(s==='badge'&&c.state==='skipped'){name='No badge';}
       h+='<div class="cell '+cls+'"><span class="s">'+esc(name)+'</span>'+(c.note&&!(s==='badge'&&c.state==='done')?'<span class="nt">'+esc(c.note)+'</span>':'')+'</div>';
@@ -183,7 +193,7 @@ $('play').onclick=()=>{
   }
 };
 $('restart').onclick=()=>{
-  if(mode==='live') reconnect();
+  if(mode==='live') resetLive();
   else {now=0;startReplay();}
 };
 $('scrub').oninput=e=>{
@@ -198,6 +208,7 @@ function setMode(m){
   mode=m; $('mReplay').classList.toggle('on',m==='replay'); $('mLive').classList.toggle('on',m==='live');
   $('replayCtl').style.display=m==='replay'?'flex':'none'; $('liveCtl').style.display=m==='live'?'flex':'none';
   $('modeNote').textContent=m==='replay'?(replay[0]===SAMPLE[0]?'Replay of an illustrative session (demo timescale)':'Replay of imported session'):'Live events from the extension and backend';
+  $('restart').textContent=m==='live'?'Reset':'Restart';
   playing=false;
   if(m==='live'){events=live;now=live.at(-1)?.t ?? 0;}
   else {events=replay;now=0;$('play').textContent='Play';}
@@ -273,7 +284,9 @@ if(runtime?.id){
     port=current;
     let first=true;
     current.onMessage.addListener(batch=>{
-      if(port!==current || !Array.isArray(batch)) return;
+      if(port!==current) return;
+      if(Array.isArray(batch?.reset)){receiveEvents(batch.reset,true);first=false;return;}
+      if(!Array.isArray(batch)) return;
       receiveEvents(batch,first);
       first=false;
     });
@@ -284,7 +297,16 @@ if(runtime?.id){
       retry=setTimeout(connect,1000);
     });
   }
-  reconnect=connect;
+  resetLive=()=>{
+    receiveEvents([],true);
+    try {
+      if(!port) throw new Error('Disconnected');
+      port.postMessage({type:'reset'});
+    } catch {
+      connect();
+      $('liveState').textContent='Reset failed: reconnecting. Try again.';
+    }
+  };
   connect();
   $('recordSetting').hidden=false;
   const flag=$('recordEvents');
@@ -320,3 +342,9 @@ function setStrict(value){
 $('bStrict').onclick=()=>setStrict(true);
 $('bLegacy').onclick=()=>setStrict(false);
 setMode(runtime?.id?'live':'replay');
+
+/* ---------- Embedded inside the dashboard's Pipeline tab: compact layout, no back link ---------- */
+try {
+  const embedded=/[?&]embed=1\b/.test(globalThis.location?.search ?? '') || globalThis.top!==globalThis;
+  if(embedded){document.body.classList.add('embed');const back=$('backToDashboard');if(back)back.hidden=true;}
+} catch {}

@@ -38,7 +38,7 @@
         block-size:.35rem;transform:rotate(45deg);flex:none;margin-inline:.125rem}
       details[open] .note::after{transform:rotate(225deg)}
       .dot{flex:none;inline-size:.5rem;block-size:.5rem;border-radius:50%;background:var(--dot)}
-      .green{--dot:#20bd78}.red{--dot:#fe2c55}.neutral{--dot:#bdbdbd}
+      .green{--dot:#20bd78}.orange{--dot:#ff9f1c}.red{--dot:#fe2c55}.neutral{--dot:#bdbdbd}
       @media(pointer:coarse){.note{min-block-size:2.75rem}}
     `;
     const neutral = result.color === 'neutral';
@@ -112,7 +112,7 @@
   function lookup(id) {
     if (cache.has(id)) return cache.get(id);
     const request = chrome.runtime.sendMessage({ type: 'GET_VIDEO', v: 1, video_id: id })
-      .then(reply => reply?.ok ? display(reply.video, id) : null)
+      .then(reply => reply?.ok ? display({ ...reply.video, v04: true }, id) : null)
       .catch(() => {
         if (cache.get(id) === request) cache.delete(id);
         return null;

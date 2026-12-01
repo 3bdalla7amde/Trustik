@@ -27,7 +27,7 @@ test('a failed settings load is reported and the next message can start the work
   }
 });
 
-for (const oldDeadline of [6000, 20000, 28000]) {
+for (const oldDeadline of [6000, 20000, 28000, 45000]) {
   test(`loading settings upgrades the saved ${oldDeadline} ms deadline`, async () => {
     const { createSettings } = await import('../core/settings.js');
     const saved = { backendUrl: 'http://127.0.0.1:8000', maxClaims: 2, analyzeDeadlineMs: oldDeadline };
@@ -39,9 +39,9 @@ for (const oldDeadline of [6000, 20000, 28000]) {
         Object.assign(saved, settings);
       },
     };
-    assert.equal((await createSettings(storage).load()).analyzeDeadlineMs, 45000);
-    assert.equal((await createSettings(storage).load()).analyzeDeadlineMs, 45000);
-    assert.deepEqual(writes, [{ backendUrl: 'http://127.0.0.1:8000', maxClaims: 2, analyzeDeadlineMs: 45000 }]);
+    assert.equal((await createSettings(storage).load()).analyzeDeadlineMs, 90000);
+    assert.equal((await createSettings(storage).load()).analyzeDeadlineMs, 90000);
+    assert.deepEqual(writes, [{ backendUrl: 'http://127.0.0.1:8000', maxClaims: 2, analyzeDeadlineMs: 90000 }]);
     saved.analyzeDeadlineMs = 15000;
     assert.equal((await createSettings(storage).load()).analyzeDeadlineMs, 15000);
     assert.equal(writes.length, 1);
@@ -192,6 +192,60 @@ test('dashboard export replays source events after a worker restart', async () =
     assert.equal(response.file.records[0].video_id, video_id);
     assert.deepEqual(globalThis.TrustikDashboardEvents.parseEvents(JSON.stringify(response.file)), [event]);
   } finally {
+    delete globalThis.chrome;
+  }
+});
+
+test('the pipeline history resets with the video list and shows re-delivered videos again', async () => {
+  const { FakeStorage, sleep } = await import('./_helpers.js');
+  const local = new FakeStorage();
+  const session = new FakeStorage();
+  local.data.settings = { enableDashboardEvents: true };
+  let listener, connected;
+  globalThis.chrome = {
+    storage: { local, session },
+    tabs: { onRemoved: { addListener() {} }, async sendMessage() {} },
+    runtime: { getManifest: () => ({ version: '0.4.0' }), async sendMessage() {},
+      onConnect: { addListener(fn) { connected = fn; } },
+      onMessage: { addListener(fn) { listener = fn; } } },
+  };
+  try {
+    await import('../background.js?dashboard-reset');
+    const call = (msg, tab = 7) => new Promise(resolve => listener({ v: 1, ...msg }, { tab: { id: tab } }, resolve));
+    const item = video_id => ({ video_id, metadata: { caption_tracks: [] }, track_urls: [],
+      provenance: { feed_type: 'for_you', item_index: 0, batch_size: 1, received_at: Date.now() } });
+    const [a, b] = ['7000000000000000001', '7000000000000000002'];
+    const load = async (id, tab) => {
+      await call({ type: 'PAGE_SESSION', session_id: 's' + id }, tab);
+      await call({ type: 'DISCOVERED', session_id: 's' + id, items: [item(id)] }, tab);
+    };
+    const shown = async () => [...new Set((await sleep(10), session.data.pipeline_dashboard_history.events).map(e => e.video.split(':')[0]))];
+    await load(a);
+    assert.deepEqual(await shown(), [a]);
+    await load(a); // page refresh delivering an already stored video
+    assert.deepEqual(await shown(), [a]);
+    await load(b);
+    assert.deepEqual(await shown(), [b]);
+    await sleep(5);
+    await load(a, 8); // a second TikTok tab: view and list both move to the page loaded last
+    assert.deepEqual(await shown(), [a]);
+    const followed = await call({ type: 'LIST_VIDEOS', tab_id: 999, follow: true });
+    assert.equal(followed.tab_id, 8);
+    assert.deepEqual(followed.videos.map(v => v.video_id), [a]);
+    let receive;
+    const sent = [];
+    connected({ name: 'trustik-dashboard', onDisconnect: { addListener() {} },
+      onMessage: { addListener(fn) { receive = fn; } }, postMessage(message) { sent.push(message); } });
+    await sleep(20);
+    receive({ type: 'reset' });
+    await sleep(20);
+    assert.deepEqual(sent.at(-1), { reset: [] });
+    assert.deepEqual(session.data.pipeline_dashboard_history.events, []);
+    await load(a);
+    assert.equal((await call({ type: 'CLEAR_ALL' })).ok, true);
+    assert.deepEqual(await shown(), []);
+  } finally {
+    await sleep(175);
     delete globalThis.chrome;
   }
 });

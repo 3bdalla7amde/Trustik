@@ -50,6 +50,7 @@ h1 b{color:var(--cyan);text-shadow:2px 0 var(--pink)}
 .b-trusted{border-color:var(--cyan);background:#0a2a29}.b-trusted .s{color:var(--cyan)}
 .b-misinfo .s{font-size:9px;letter-spacing:0}
 .b-misinfo{border-color:var(--pink);background:#2a0b14}.b-misinfo .s{color:var(--pink)}
+.b-misleading{border-color:#ff9f1c;background:#2a1a05}.b-misleading .s{color:#ff9f1c}
 @keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(37,244,238,.35)}50%{box-shadow:0 0 0 5px rgba(37,244,238,0)}}
 .ctl{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:14px 0}
 .btn{background:var(--panel);border:1px solid var(--line);color:var(--text);padding:8px 14px;border-radius:10px;cursor:pointer;font:inherit}
@@ -63,15 +64,17 @@ input[type=range]{flex:1;min-width:140px;accent-color:var(--pink)}
 .legend{display:flex;flex-wrap:wrap;gap:12px;color:var(--mute);font-size:12px;margin-top:12px}
 .legend span:before{content:"";display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:var(--c)}
 .note{color:var(--mute);font-size:12px;margin-top:10px}
+body.embed{padding:8px}body.embed h1{font-size:16px}
 </style>
 </head>
 <body>
 <header>
   <div>
+    <a id="backToDashboard" href="toolbar.html?view=dashboard" style="color:var(--cyan);font-size:12px">&larr; Dashboard</a>
     <h1>Trustik <b>Live Pipeline</b></h1>
     <div class="sub" id="modeNote">Multimodal claim-verification pipeline: per-video progress</div>
   </div>
-  <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="restart">Restart</button><div class="seg" role="group" aria-label="Badge policy"><button id="bStrict" class="on" title="v0.4: only two badges">Strict badges</button><button id="bLegacy" title="v0.3 style neutral status badges">Legacy badges</button></div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="restart">Restart</button><div class="seg" role="group" aria-label="Badge policy"><button id="bStrict" class="on" title="v0.5: Trusted, Misleading, Misinformation detected">Strict badges</button><button id="bLegacy" title="v0.3 style neutral status badges">Legacy badges</button></div>
   <div class="seg" role="group" aria-label="Mode">
     <button id="mReplay" class="on">Replay</button>
     <button id="mLive">Live</button>
@@ -113,7 +116,7 @@ input[type=range]{flex:1;min-width:140px;accent-color:var(--pink)}
 <p><b>Strict mode (v0.4 flags on):</b> the assessment appears in Evidence analysis. Only <span style="color:var(--cyan)">Trusted</span> and <span style="color:var(--pink)">Misinformation detected</span>. Every other outcome shows no badge.</p>
 <p><b>Legacy mode (v0.4 flags off, v0.3.3 behaviour):</b> besides the two verdicts (shown as "Evidence supports the main transcript claims" / "Evidence contradicts a main transcript claim"), neutral status badges appear: Video captured, Looking for a transcript, Transcript unavailable, No TikTok captions available, Could not load TikTok captions, Transcript ready for analysis, Analysis queued, Analyzing the transcript, Waiting to retry analysis, Retrying analysis, Analysis incomplete, Analysis failed, Assessment inconclusive, Transcript not assessed, Synthetic test result. Videos with no checkable claims show nothing in either mode.</p></details>
 <div class="log" id="log" aria-live="polite"></div>
-<p class="note"><b>Method.</b> Text is acquired from the cheapest reliable source first: native captions, then local speech recognition, then local OCR. Absence of a source triggers a fallback, which is the designed behaviour. Gemini first extracts the central claims. Evidence is then retrieved (Serper search, httpx page fetch, Crawl4AI text extraction when simpler extraction is insufficient), and a second Gemini call analyses each claim against that evidence. When a viewer moves on, queued local work is skipped; a paid call already in flight completes and is stored, but no further stage starts and nothing is shown. Only two verdicts are ever displayed (Trusted, Misinformation detected); every other outcome withholds the badge.</p>
+<p class="note"><b>Method.</b> Text is acquired from the cheapest reliable source first: native captions, then local speech recognition, then local OCR. Absence of a source triggers a fallback, which is the designed behaviour. Gemini first extracts the central claims. Evidence is then retrieved (Serper web search, plus Google Scholar for health and science claims; httpx page fetch; trafilatura text extraction, with Crawl4AI only as a fallback), and a second Gemini call analyses each claim against that evidence. When a viewer moves on, queued local work is skipped; a paid call already in flight completes and is stored, but no further stage starts and nothing is shown. Three verdicts can be displayed: Trusted (every central claim supported; a wrong side detail is listed in the details), Misleading (the claims hold but the conclusion the speaker states outright is contradicted) and Misinformation detected (a central claim is contradicted). Every other outcome withholds the badge.</p>
 
 <script src="dashboard-events.js"></script>
 <script src="pipeline-dashboard.js"></script>

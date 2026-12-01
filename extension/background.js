@@ -34,7 +34,7 @@ async function saveDashboard() {
       await dashboardStorage.set({ [dashboardStorageKey]: dashboard.snapshot() });
     }
   } catch (error) {
-    console.warn('TikTrust could not save pipeline event history', error);
+    console.warn('Trustik could not save pipeline event history', error);
   } finally {
     savingDashboard = false;
   }
@@ -50,12 +50,25 @@ const dashboard = createDashboardBus({
     }
   },
 });
+// The pipeline view follows the dashboard's video list: whatever empties that list empties the view.
+function resetDashboard(options) {
+  dashboard.reset(options);
+  dashboardChanged = true;
+  void saveDashboard();
+  for (const port of dashboardPorts) {
+    try { port.postMessage({ reset: dashboard.events() }); }
+    catch { dashboardPorts.delete(port); }
+  }
+}
 chrome.runtime.onConnect?.addListener(port => {
   if (port.name !== 'trustik-dashboard') return;
   let disconnected = false;
   port.onDisconnect.addListener(() => {
     disconnected = true;
     dashboardPorts.delete(port);
+  });
+  port.onMessage?.addListener(message => {
+    if (message?.type === 'reset') void startup?.then(error => { if (!error) resetDashboard(); });
   });
   startup ??= start();
   void startup.then(error => {
@@ -81,13 +94,15 @@ for (const extractor of createLocalMediaProviders({ getRefs: id => mediaRefs.get
 
 const visualQueue = new Map();
 let visualRunning = null;
+let isCurrentVideo = () => false;
 let visualTimer;
 function queueVisual(record, context, signal, dashboardRow) {
   if (!settings.get().enableVisualEnrichment || visualQueue.size >= 8 ||
-      record.visual_coverage || signal?.aborted) return;
+      signal?.aborted || visualQueue.has(record.video_id) || visualRunning?.id === record.video_id) return;
+  const previous = record.visual_coverage;
+  if (previous && previous.status !== 'skipped') return;
   const visit = pipeline.visitFor(record.video_id) ?? record.analysis_visit;
-  if (signal && !pipeline.canUpdate(visit)) return;
-  const coverage = { status: 'queued', context, material_missing: true, ...(visit ? { visit } : {}) };
+  const coverage = { ...previous, status: 'queued', context, material_missing: true, ...(visit ? { visit } : {}) };
   record.visual_coverage = coverage;
   const controller = new AbortController();
   visualQueue.set(record.video_id, { record, coverage, signal, controller, visit, dashboardRow });
@@ -103,17 +118,21 @@ async function runVisual() {
     visualTimer = setTimeout(runVisual, 500);
     return;
   }
-  const [id, { record, coverage, signal, controller, visit, dashboardRow }] = visualQueue.entries().next().value;
+  const id = [...visualQueue.keys()].find(isCurrentVideo) ?? visualQueue.keys().next().value;
+  const { record, coverage, signal, controller, visit, dashboardRow } = visualQueue.get(id);
   visualQueue.delete(id);
   visualRunning = { id, controller, visit };
   const deadline = AbortSignal.timeout(125000);
   const combined = AbortSignal.any([deadline, controller.signal, ...(signal ? [signal] : [])]);
   let ocrRunning = false;
+  let analyzingVisual = false;
   try {
     combined.throwIfAborted();
     if (dashboardRow) dashboard.emit(dashboardRow, 'ocr', 'running');
     ocrRunning = true;
-    const result = await registry.get('local_ocr').run(record, { signal: combined, optionalVisual: true });
+    const result = coverage.artifact
+      ? { outcome: 'ok', transcript: coverage.artifact.transcript, payload: coverage.artifact }
+      : await registry.get('local_ocr').run(record, { signal: deadline, optionalVisual: true });
     if (dashboardRow) dashboard.emit(dashboardRow, 'ocr',
       result.outcome === 'ok' ? 'done' : result.outcome === 'none' ? 'na' : 'failed');
     ocrRunning = false;
@@ -122,17 +141,18 @@ async function runVisual() {
       return;
     }
     coverage.artifact = { transcript: result.transcript, ...result.payload };
+    combined.throwIfAborted();
     const { text, language, completeness } = result.transcript;
     if (store.get(id) === record && !record.visual_analysis_attempted && settings.get().enableVisualEnrichment &&
-        analyzer.enabled() && (!visit || pipeline.canUpdate(visit)) && !combined.aborted &&
+        analyzer.enabled() && !combined.aborted &&
         typeof text === 'string' && text.trim() && /^[A-Za-z0-9-]{1,64}$/.test(language) &&
         ['complete', 'truncated', 'unknown'].includes(completeness)) {
       record.visual_analysis_attempted = true;
+      analyzingVisual = true;
       store.touch(id);
       await store.flush();
       combined.throwIfAborted();
-      if (store.get(id) !== record || !settings.get().enableVisualEnrichment ||
-          (visit && !pipeline.canUpdate(visit))) return;
+      if (store.get(id) !== record || !settings.get().enableVisualEnrichment) return;
       // Keep the sampled text's claims and evidence separate from the primary video verdict.
       const visual = { ...record, transcript: { text, language, completeness, source: 'ocr' } };
       const observe = dashboardRow && settings.get().enableDashboardEvents;
@@ -140,23 +160,27 @@ async function runVisual() {
         dashboard.emit(dashboardRow, 'extract', 'queued');
         dashboard.observe(dashboardRow);
       }
-      coverage.analysis = await analyzer.analyze(visual, {
+      const result = await analyzer.analyze(visual, {
         onDashboardStage: observe ? (stage, state, time, note) => {
           if (!note) dashboard.serverStage(dashboardRow, stage, state, time);
         } : undefined,
         visit, visitSignal: combined, retryTransport: false, canPublishProgress: () => false,
       });
+      if (result.error?.code === 'visit_skipped') combined.throwIfAborted();
+      coverage.analysis = result;
     }
     coverage.status = 'text_extracted';
   } catch {
     coverage.status = (signal?.aborted || controller.signal.aborted) ? 'skipped' : 'unavailable';
+    if (analyzingVisual && coverage.status === 'skipped') delete record.visual_analysis_attempted;
     if (dashboardRow && ocrRunning) dashboard.emit(dashboardRow, 'ocr',
       coverage.status === 'skipped' ? 'skipped' : 'failed');
   } finally {
     visualRunning = null;
     if (store.get(id) === record) {
       store.touch(id);
-      if (!visit || pipeline.canUpdate(visit)) notify();
+      if (!visit || isCurrentVideo(id)) notify();
+      if (isCurrentVideo(id) && coverage.status === 'skipped') queueVisual(record, coverage.context, undefined, dashboardRow);
     }
     if (visualQueue.size) visualTimer = setTimeout(runVisual, 500);
   }
@@ -197,27 +221,45 @@ function notify() {
 
 const pipeline = createPipeline({
   store, registry, analyzer, getSettings: settings.get, notify, dashboard,
+  onDeferred: scheduleRecovery,
   isInFeed: id => feedSessions.includes(id),
   feedRank: id => feedSessions.rank(id),
+  feedOrder: tab => feedSessions.order(tab),
   onVisual: queueVisual,
-  onVisitChange(isCurrent) {
+  onVisitChange(isCurrent, isRetained) {
+    isCurrentVideo = isCurrent;
     for (const [id, item] of visualQueue) {
-      if (item.visit && !pipeline.canUpdate(item.visit)) {
+      if (item.visit && !isRetained(id)) {
         item.controller.abort();
+        item.coverage.status = 'skipped';
+        store.touch(id);
         visualQueue.delete(id);
       }
     }
-    if (visualRunning && (visualRunning.visit ? !pipeline.canUpdate(visualRunning.visit) : !isCurrent(visualRunning.id))) {
-      visualRunning.controller.abort();
-    }
+    if (visualRunning?.visit && !isRetained(visualRunning.id)) visualRunning.controller.abort();
   },
-  onPrimaryLocal: () => visualRunning?.controller.abort(),
   log: (...a) => console.warn('[tiktrust]', ...a),
 });
 
 chrome.tabs?.onRemoved?.addListener(tab => pipeline.endVisit(tab));
 
 let startup;
+const recoveryAlarm = 'tiktrust-analysis-recovery';
+async function scheduleRecovery(when) {
+  try {
+    const alarm = await chrome.alarms?.get(recoveryAlarm);
+    if (!alarm || alarm.scheduledTime > when) await chrome.alarms?.create(recoveryAlarm, { when });
+  } catch (error) {
+    console.warn('Trustik could not schedule analysis recovery', error);
+  }
+}
+chrome.alarms?.onAlarm.addListener(alarm => {
+  if (alarm.name !== recoveryAlarm) return;
+  startup ??= start();
+  void startup.then(error => { if (!error) pipeline.resume(); });
+});
+chrome.runtime.onStartup?.addListener(() => { startup ??= start(); });
+
 async function start() {
   let step = 'loading settings';
   try {
@@ -227,7 +269,7 @@ async function start() {
         const saved = await dashboardStorage.get(dashboardStorageKey);
         dashboard.restore(saved[dashboardStorageKey]);
       } catch (error) {
-        console.warn('TikTrust could not restore pipeline event history', error);
+        console.warn('Trustik could not restore pipeline event history', error);
       }
     }
     step = 'loading saved videos';
@@ -239,7 +281,9 @@ async function start() {
       ? feedSessions.tabIds().flatMap(tab => {
           const session = feedSessions.summary(tab);
           const active = session?.shadow_visits?.at(-1);
-          return active?.video_id ? [[tab, { ...active, session_id: session.id }]] : [];
+          if (!active) return [];
+          const anchor = session.shadow_visits.findLast(visit => visit.video_id)?.video_id;
+          return [[tab, { ...active, session_id: session.id, retention_anchor_id: anchor }]];
         })
       : [];
     pipeline.resume(savedVisits);
@@ -247,7 +291,7 @@ async function start() {
   } catch (error) {
     startup = undefined;
     const detail = error instanceof Error ? error.message : String(error);
-    return `TikTrust startup failed while ${step}: ${detail}`;
+    return `Trustik startup failed while ${step}: ${detail}`;
   }
 }
 
@@ -271,6 +315,7 @@ async function runRefresh() {
   visualRunning?.controller.abort();
   mediaRefs.clear();
   const files = await refreshFeed({ pipeline, store, downloads: chrome.downloads, sessions: feedSessions });
+  resetDashboard({ newFeed: true });
   // Reload only AFTER the worker is warm and state is clean: the fresh page then meets a ready
   // worker and a hook with no stale per-page memory of the old feed.
   await reloadTikTokTabs();
@@ -287,6 +332,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       case MSG.PAGE_SESSION:
         if (settings.get().enableAdaptiveScheduler || settings.get().enableDashboardEvents) pipeline.endVisit(_sender.tab?.id ?? 0);
         await feedSessions.begin(_sender.tab?.id ?? 0, msg.session_id);
+        resetDashboard({ newFeed: true });
         notify();
         return sendResponse({ ok: true });
       case 'SHADOW_VISIT': {
@@ -362,29 +408,61 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       }
       case MSG.EXPORT_DASHBOARD:
       case MSG.LIST_VIDEOS: {
-        const tab = msg.tab_id ?? _sender.tab?.id ?? 0;
+        // The dashboard follows the TikTok page loaded last, like the pipeline view.
+        const tab = (msg.follow ? feedSessions.latest() : null) ?? msg.tab_id ?? _sender.tab?.id ?? 0;
         const videos = pipeline.list(1000).map(record => pipeline.getVideo(record.video_id, tab));
         const records = feedSessions.filter(tab, videos).slice(0, Math.min(Number(msg.limit) || 200, 1000));
         if (msg.type === MSG.EXPORT_DASHBOARD) {
           const ids = new Set(records.map(record => record.video_id));
           const events = dashboard.events().filter(event => ids.has(event.video.split(':', 1)[0]));
-          return sendResponse({ ok: true, file: { format: 'trustik-dashboard-v1', records, events } });
+          return sendResponse({ ok: true, file: { format: 'trustik-dashboard-v1',
+            build: { research_build: 'v0.4', extension_version: chrome.runtime.getManifest().version },
+            records, events } });
         }
-        return sendResponse({ ok: true, session: feedSessions.summary(tab), videos: records });
+        return sendResponse({ ok: true, session: feedSessions.summary(tab), tab_id: tab, videos: records });
       }
       case MSG.RETRY_ANALYSIS:
         return sendResponse({ ok: pipeline.retryAnalysis(String(msg.video_id)) });
       case MSG.ANALYZE_VIDEO:
         return sendResponse({ ok: pipeline.analyzeSaved(String(msg.video_id)) });
-      case MSG.GET_SETTINGS:
-        return sendResponse({ ok: true, settings: settings.get() });
+      case MSG.GET_SETTINGS: {
+        const { serverToken, mediaToken, ...view } = settings.get();
+        return sendResponse({ ok: true, settings: { ...view, serverTokenConfigured: Boolean(serverToken) } });
+      }
       case MSG.SET_SETTINGS: {
-        const updated = await settings.set(msg.patch);
+        if (_sender.url && !_sender.url.startsWith(chrome.runtime.getURL(''))) {
+          return sendResponse({ ok: false, error: 'Settings require a Trustik extension page.' });
+        }
+        const { serverToken, mediaToken, ...updated } = await settings.set(msg.patch);
         pipeline.resume();
         return sendResponse({ ok: true, settings: updated });
       }
+      case MSG.BACKEND_SETTINGS: {
+        if (_sender.url?.split(/[?#]/, 1)[0] !== chrome.runtime.getURL('debug/toolbar.html')) {
+          return sendResponse({ ok: false, message: 'Open the Trustik dashboard to edit the backend profile.' });
+        }
+        const { backendUrl, serverToken } = settings.get();
+        if (!backendUrl) return sendResponse({ ok: false, message: 'Connect a local backend in Diagnostics first.' });
+        const url = new URL(backendUrl);
+        if (url.protocol !== 'http:' || !['localhost', '127.0.0.1'].includes(url.hostname) || url.pathname !== '/') {
+          return sendResponse({ ok: false, message: 'The startup profile can only be edited on a local HTTP backend.' });
+        }
+        try {
+          const response = await fetch(url.origin + '/v1/runtime-settings', {
+            method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
+            signal: AbortSignal.timeout(6000),
+            headers: { 'Content-Type': 'application/json', ...(serverToken ? { Authorization: 'Bearer ' + serverToken } : {}) },
+            body: JSON.stringify(msg.update ?? {}),
+          });
+          const profile = await response.json();
+          return sendResponse({ ...profile, ok: response.ok });
+        } catch {
+          return sendResponse({ ok: false, message: 'Could not reach the backend settings editor. Start the v0.4 backend and reload this tab.' });
+        }
+      }
       case MSG.CLEAR_ALL:
         await store.clearAll();
+        resetDashboard({ newFeed: true });
         return sendResponse({ ok: true });
       case MSG.REFRESH_FEED: {
         if (refreshing) return sendResponse({ ok: false, error: 'Feed refresh is in progress.' });
